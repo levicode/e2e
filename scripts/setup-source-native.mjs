@@ -5,7 +5,7 @@ import {spawnSync,execFileSync} from 'node:child_process';
 import {readFileSync,writeFileSync,mkdirSync,openSync,closeSync,existsSync,lstatSync,realpathSync} from 'node:fs';
 import {resolve,join,relative,isAbsolute,dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
-export const NATIVE=Object.freeze({commit:'0df91ca8e4648a407ef25a5cd0190823b8524e2f',tree:'3ad7b8cd557bd58b5c989c635fa829d44354ed19'});
+export const NATIVE=Object.freeze({commit:'7b0a5a9e42972cc08435e2f8dab046a85297c515',tree:'5b3f2863b171f8510044a4ef24ce2536d70aefcd'});
 export const LOCK='5aa88b1ba882a33ccbfebe9bac5ef2c3b856130de6b684737c7060a80e4020a0';
 const hash=b=>createHash('sha256').update(b).digest('hex');
 export function outside(root,p){const r=relative(root,p);return r==='..'||r.startsWith('../')||isAbsolute(r);}
