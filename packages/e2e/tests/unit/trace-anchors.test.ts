@@ -68,9 +68,9 @@ describe('describeDeltaFromTruncatedStart', () => {
     expect(delta?.appeared.slice(0, 5)).toEqual([
       { ...target, value: id },
       { role: 'link', name: `Item ${id}` },
+      { role: 'row', name: `Item ${id} details` },
       { role: 'link', name: `Item ${id} at 12:34` },
       { role: 'cell', name: id },
-      { role: 'row', name: `Item ${id} details` },
     ]);
   });
 
@@ -257,6 +257,54 @@ describe('describeDelta', () => {
     const before = nodes([heading, node('c0', { text: '41 items' })]);
     const after = nodes([heading, node('c1', { text: '42 items' }), node('n', { text: 'Item added' })]);
     expect(describeDelta(before, after, false)).toEqual({ appeared: [{ text: 'Item added' }], gone: [{ text: '41 items' }] });
+  });
+
+  it('filters formatted quantities on both sides, keeping named values, alerts, and literal outcomes', () => {
+    const quantities = ['12,345,678', '456,789.00', '17.25', '0.00', '12万', '1.7亿', '8+', '4.2%',
+      '12,345 人', '9次', '99.50元', '1.2万人', '3万+', '2亿+次'];
+    const statuses = [node('ok', { role: 'alert', text: '17.25' }), node('level', { role: 'status', name: 'Level', text: '2.50' })];
+    const field = node('rate', { role: 'textbox', name: 'Rate', value: '12.50' });
+    const literal = node('value', { text: 'Version 1.20 ready' });
+    const start = nodes([emptyMarker, ...quantities.map((text, index) => node(String(index), { text }))]);
+    const end = nodes([...statuses, field, literal, node('estimate', { role: 'status', text: '98,765' })]);
+    expect(describeDelta(start, end, false)).toEqual({
+      appeared: [{ role: 'alert', text: '17.25' }, { role: 'status', name: 'Level', text: '2.50' },
+        { role: 'textbox', name: 'Rate', value: '12.50' }, { text: 'Version 1.20 ready' }],
+      gone: [{ role: 'status', name: 'Marker', text: 'empty' }],
+    });
+    expect(appeared(none, nodes([node('only', { text: '12,345.00' })]))).toEqual([{ text: '12,345.00' }]);
+  });
+
+  it('keeps the acted-on field and switch when surrounding data would fill the cap', () => {
+    const field = { role: 'textbox', name: 'Title' };
+    const toggle = { role: 'switch', name: 'Notifications' };
+    const start = nodes([node('field', field), node('switch', toggle)]);
+    const rows = Array.from({ length: MAX_TRACE_ANCHORS }, (_, i) => node(String(i), { text: 'Row ' + String(i) }));
+    const value = 'item1234567890';
+    const end = nodes([...rows, node('count', { role: 'status', text: '1,234' }),
+      node('field', { ...field, value }), node('switch', { ...toggle, states: { checked: true } })]);
+    expect(describeDelta(start, end, false, [field, toggle]).appeared.slice(0, 2)).toEqual([
+      { ...field, value }, { ...toggle, states: ['checked'] },
+    ]);
+  });
+
+  it('drops a changing bare fraction and destination counters, preserving standalone results and field values', () => {
+    const field = { role: 'textbox', name: 'Title' };
+    const title = 'x'.repeat(44);
+    const section = (count: string, value?: string) => nodes([node('count', { text: count }), node('field', { ...field, value: value ?? '' })]);
+    const start = section('0 / 90');
+    const end = section('44/90', title);
+    expect(describeDelta(start, end, false)).toEqual({ appeared: [{ ...field, value: title }], gone: [field] });
+    const fraction = node('progress', { text: '7 / 40' });
+    const numericValue = { ...field, value: '4/10' };
+    const connected = nodes([fraction, node('title', numericValue), toast]);
+    expect(describeDelta(none, connected, true).appeared).toEqual([numericValue, { text: 'Playbook saved' }]);
+    expect(appeared(none, connected)).toContainEqual({ text: '7 / 40' });
+    expect(describeDelta(nodes([node('previous', { text: '0/40' })]), nodes([fraction]), false).appeared)
+      .toEqual([{ text: '7 / 40' }]);
+    expect(describeDeltaFromTruncatedStart(start, nodes([...end.values(), savedMarker,
+      node('total', { role: 'status', text: '19,876' })]), [field], () => false)?.appeared)
+      .toEqual([{ role: 'status', name: 'Marker', text: 'saved' }, { ...field, value: title }]);
   });
 
   it('treats a localized count on a destination page as data when another anchor holds', () => {

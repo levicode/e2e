@@ -535,6 +535,7 @@ class ActDispatch {
     const origin = this.runtime.app.base?.origin;
     let opening = true;
     return {
+      get lastObservedAtMs() { return feed.lastObservedAtMs; },
       get currentScreen() {
         const latest = feed.latest;
         return latest?.kind === 'semantic' ? screenOf(latest, origin) : undefined;

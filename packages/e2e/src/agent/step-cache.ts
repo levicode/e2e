@@ -45,6 +45,8 @@ import { bound } from '../internal/text.ts';
  * location and evidence kind, so path checks need no separate observation.
  */
 export interface StepCacheHost extends ReplayHost {
+  /** Completion time of the last page observation, before any following model decision. */
+  readonly lastObservedAtMs?: number;
   /** The latest semantic look in hand, without another engine read. */
   readonly currentScreen?: SemanticScreen | undefined;
   /** Optional comparison with the last completed step, verified on a new capture. */
@@ -140,7 +142,7 @@ const STALE_REASONS: ReadonlySet<StepCacheInfo['reason']> = new Set<StepCacheInf
 ]);
 
 /** Margin added to a recorded step's duration when replay waits for its end state. */
-const END_WAIT_MARGIN_MS = 10_000;
+const END_WAIT_MARGIN_MS = 3_000;
 /**
  * How long a replay waits for a recorded destination path to be the current
  * one. The replayed tap that starts a navigation returns before the new
@@ -164,11 +166,8 @@ export class StepTraceSession {
   private recordedBy: RecordedModel | undefined;
   private prefix: ReplayedPrefix | undefined;
   private startPath: string | undefined;
-  private startedMs = Date.now();
   /** When the replay handed the step to the executor, if it did. */
   private handedOffMs: number | undefined;
-  /** When the executor finished; its turn is not app settling time. */
-  private executorCompletedMs: number | undefined;
   /**
    * The screen before any action, captured only when this step may write: the
    * staged trace's end anchors are the delta between this and the passing
@@ -273,7 +272,6 @@ export class StepTraceSession {
    * the opening look propagate.
    */
   async begin(): Promise<StepVerdict | undefined> {
-    this.startedMs = Date.now();
     // Outside `cache.strict`, a retry records like any step but never replays;
     // the report says so instead of looking like a step that ran with caching off.
     const read: EntryRead = this.cache.replayEligible
@@ -372,7 +370,6 @@ export class StepTraceSession {
   async conclude(outcome: StepOutcome, verdictSummary: string | undefined, recordedBy?: RecordedModel): Promise<void> {
     const recorder = this.recorder;
     if (recorder === undefined) return;
-    if (this.handedOffMs !== undefined) this.executorCompletedMs = Date.now();
     switch (outcome) {
       case 'no-verdict':
         return;
@@ -621,13 +618,6 @@ export class StepTraceSession {
     };
   }
 
-  /** Returns the app-settling baseline: the executor's verdict or, if it acted, its last action. */
-  private endWaitBaselineMs(recorder: TraceRecorder): number {
-    const lastActionAtMs = recorder.lastActionAtMs ?? this.startedMs;
-    if (this.handedOffMs === undefined || (recorder.lastActionAtMs ?? 0) > this.handedOffMs) return lastActionAtMs;
-    return this.executorCompletedMs ?? this.handedOffMs;
-  }
-
   /**
    * Stages the recorded trace for attempt-end settlement. The write is
    * deferred, not immediate: the trace is confirmed or evicted at attempt end
@@ -649,7 +639,14 @@ export class StepTraceSession {
    */
   private async stage(recorder: TraceRecorder, verdictSummary: string | undefined, recordedBy: RecordedModel | undefined): Promise<StageOutcome> {
     if (!this.host.traceEligible || this.startNodes === undefined || recorder.recordedCount === 0) return 'skipped';
+    // Measure through the page read the executor judged, then time staging's
+    // own settled read. The interval between them belongs to the executor.
+    // Healing starts a new window at hand-off so an old replay wait cannot compound.
+    const probeStartedMs = Date.now();
+    const baselineMs = Math.max(recorder.lastActionAtMs ?? probeStartedMs, this.handedOffMs ?? 0);
+    const observedWaitMs = Math.max(0, (this.host.lastObservedAtMs ?? baselineMs) - baselineMs);
     const observation = await probeScreen(this.host, 'held-still');
+    const endWaitMs = observedWaitMs + Math.max(0, Date.now() - probeStartedMs) + END_WAIT_MARGIN_MS;
     if (!this.host.traceEligible || observation?.kind !== 'semantic') return 'skipped';
     if (observation.truncated === true) return this.skipTruncatedRecording();
     const { nodes: endNodes, path: endPath } = observation;
@@ -657,9 +654,10 @@ export class StepTraceSession {
     // the ledger as it is now, an unchanged node is no delta.
     const startNodes = redactNodesAgain(this.startNodes, this.redaction);
     const routeMoved = this.startPath !== undefined && endPath !== undefined && !sameRoute(this.startPath, endPath);
+    const targets = inputTargets(recorder.recordedActions);
     const delta = this.startTruncated && !routeMoved
-      ? describeDeltaFromTruncatedStart(startNodes, endNodes, inputTargets(recorder.recordedActions), templateValueMatcher(this.options.templates))
-      : describeDelta(startNodes, endNodes, routeMoved);
+      ? describeDeltaFromTruncatedStart(startNodes, endNodes, targets, templateValueMatcher(this.options.templates))
+      : describeDelta(startNodes, endNodes, routeMoved, targets);
     if (delta === undefined) return this.skipTruncatedRecording();
     if (delta.appeared.length === 0 && delta.gone.length === 0 && !routeMoved) return 'no-change';
     const trace = recorder.finalize({
@@ -672,14 +670,7 @@ export class StepTraceSession {
       endAnchors: delta.appeared,
       goneAnchors: delta.gone,
       ...(this.startTruncated ? { baselineTruncated: true } : {}),
-      // How long the app took to show its end state after the last action,
-      // plus room for a slower day: the budget a replay waits for the anchors
-      // to return. Measured from the last action, not the step's start: the
-      // model's thinking time before that action is no reason for a replay,
-      // which does not think, to wait. After a hand-off, the executor's last
-      // action is the baseline when it acted; otherwise its completion is the
-      // baseline. The replay and executor turn are not app settling time.
-      endWaitMs: Date.now() - this.endWaitBaselineMs(recorder) + END_WAIT_MARGIN_MS,
+      endWaitMs,
       keyedBy: this.claim.context,
     });
     if (trace === undefined) return 'skipped';

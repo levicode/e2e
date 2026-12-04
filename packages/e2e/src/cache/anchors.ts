@@ -95,11 +95,12 @@ export function describeDelta(
   startNodes: ReadonlyMap<string, RedactedNode>,
   endNodes: ReadonlyMap<string, RedactedNode>,
   routeMoved: boolean,
+  inputTargets: readonly TraceTargetDescriptor[] = [],
 ): StepDelta {
-  const { start, end, appeared, gone } = comparedAnchors(startNodes, endNodes);
+  const { start, end, appeared, gone, echoes } = comparedAnchors(startNodes, endNodes, inputTargets);
   return {
-    appeared: orderedSide(appeared, start, routeMoved),
-    gone: orderedSide(gone, end, routeMoved),
+    appeared: orderedSide(appeared, start, routeMoved, echoes),
+    gone: orderedSide(gone, end, routeMoved, echoes),
   };
 }
 
@@ -114,44 +115,41 @@ export function describeDeltaFromTruncatedStart(
   inputTargets: readonly TraceTargetDescriptor[],
   hasTemplateValue: (text: string) => boolean,
 ): StepDelta | undefined {
-  const { start, end, appeared, gone } = comparedAnchors(startNodes, endNodes);
-  const echoes = inputEchoes(appeared.map((anchor) => anchor.descriptor), gone.map((anchor) => anchor.descriptor), inputTargets);
-  const outcome = truncatedStartOutcome(inputTargets, hasTemplateValue);
-  const endAnchors = orderedSide(appeared, start, false, (anchor) => outcome(anchor) || echoes(anchor));
-  const goneAnchors = orderedSide(gone, end, false, (anchor) => isAnnouncement(anchor) || echoes(anchor));
+  const { start, end, appeared, gone, echoes } = comparedAnchors(startNodes, endNodes, inputTargets);
+  const template = templateOutcome(inputTargets, hasTemplateValue);
+  const endAnchors = orderedSide(appeared, start, false, echoes, template);
+  const goneAnchors = orderedSide(gone, end, false, echoes);
   const recordedEchoes = inputEchoes(endAnchors, goneAnchors, inputTargets);
-  if (!endAnchors.some(outcome) && !(endAnchors.some(recordedEchoes) && goneAnchors.some((anchor) => !echoes(anchor)))) return undefined;
+  const witnessedOutcome = endAnchors.some((anchor) => isAnnouncement(anchor) || template(anchor));
+  if (!witnessedOutcome && !(endAnchors.some(recordedEchoes) && goneAnchors.some((anchor) => !echoes(anchor)))) return undefined;
   return { appeared: endAnchors, gone: goneAnchors };
 }
 
-/** A positive outcome that counts when the engine only read part of the starting tree. */
-function truncatedStartOutcome(
+/** A parameter that appeared on a node other than the control the step acted on. */
+function templateOutcome(
   inputTargets: readonly TraceTargetDescriptor[],
   hasTemplateValue: (text: string) => boolean,
 ): (anchor: TraceTargetDescriptor) => boolean {
   const acted = new Set(inputTargets.map(identityKey));
   return (anchor) =>
-    isAnnouncement(anchor) || (
-      !acted.has(identityKey(anchor)) &&
-      [anchor.name, anchor.text, anchor.value].some((text) => text !== undefined && hasTemplateValue(text))
-    );
+    !acted.has(identityKey(anchor)) &&
+    [anchor.name, anchor.text, anchor.value].some((text) => text !== undefined && hasTemplateValue(text));
 }
 
 /** Projects both screens and finds the distinct anchors each side contributes. */
 function comparedAnchors(
   startNodes: ReadonlyMap<string, RedactedNode>,
   endNodes: ReadonlyMap<string, RedactedNode>,
+  inputTargets: readonly TraceTargetDescriptor[],
 ) {
   const start = projectAnchors(startNodes);
   const end = projectAnchors(endNodes);
   const startKeys = new Set(start.map((anchor) => anchor.key));
   const endKeys = new Set(end.map((anchor) => anchor.key));
-  return {
-    start,
-    end,
-    appeared: distinctSide(end, (anchor) => startKeys.has(anchor.key)),
-    gone: distinctSide(start, (anchor) => endKeys.has(anchor.key) || anchorIn(anchor.descriptor, end)),
-  };
+  const appeared = distinctSide(end, (anchor) => startKeys.has(anchor.key));
+  const gone = distinctSide(start, (anchor) => endKeys.has(anchor.key) || anchorIn(anchor.descriptor, end));
+  const echoes = inputEchoes(appeared.map((anchor) => anchor.descriptor), gone.map((anchor) => anchor.descriptor), inputTargets);
+  return { start, end, appeared, gone, echoes };
 }
 
 /** One projected anchor with the node it came from. */
@@ -176,31 +174,30 @@ function orderedSide(
   nodes: readonly AnchorNode[],
   other: readonly AnchorNode[],
   routeMoved: boolean,
-  prioritize?: (anchor: TraceTargetDescriptor) => boolean,
+  echoes: (anchor: TraceTargetDescriptor) => boolean,
+  template?: (anchor: TraceTargetDescriptor) => boolean,
 ): TraceTargetDescriptor[] {
   const otherShapes = new Set(other.map((anchor) => countShape(anchor.descriptor)));
   const volatile = (anchor: TraceTargetDescriptor) => isVolatileAnchor(anchor, (count) => routeMoved || otherShapes.has(countShape(count)));
   const announcements: AnchorNode[] = [];
   const preferred: { leaves: AnchorNode[]; containers: AnchorNode[] } = { leaves: [], containers: [] };
-  const volatilePreferred: typeof preferred = { leaves: [], containers: [] };
   const leaves: AnchorNode[] = [];
   const containers: AnchorNode[] = [];
   for (const anchor of nodes) {
     if (isAnnouncement(anchor.descriptor)) announcements.push(anchor);
-    else if (prioritize?.(anchor.descriptor) === true) {
-      const group = volatile(anchor.descriptor) ? volatilePreferred : preferred;
-      (anchor.leaf ? group.leaves : group.containers).push(anchor);
-    } else (anchor.leaf ? leaves : containers).push(anchor);
+    else if (echoes(anchor.descriptor) || template?.(anchor.descriptor)) (anchor.leaf ? preferred.leaves : preferred.containers).push(anchor);
+    else (anchor.leaf ? leaves : containers).push(anchor);
   }
-  const all = [
-    ...announcements,
-    ...preferred.leaves, ...volatilePreferred.leaves,
-    ...preferred.containers, ...volatilePreferred.containers,
-    ...leaves, ...containers,
-  ];
-  // A preferred descriptor may carry a bare parameter ID or a control echo.
-  const stable = all.filter((anchor) => isAlert(anchor.descriptor) || prioritize?.(anchor.descriptor) === true || !volatile(anchor.descriptor));
-  return (stable.length > 0 ? stable : all).slice(0, MAX_TRACE_ANCHORS).map((anchor) => anchor.descriptor);
+  const ordered = [...announcements, ...preferred.leaves, ...preferred.containers, ...leaves, ...containers];
+  const stable: AnchorNode[] = [];
+  const required: AnchorNode[] = [];
+  for (const anchor of ordered) {
+    if (isAlert(anchor.descriptor) || echoes(anchor.descriptor) || !volatile(anchor.descriptor)) stable.push(anchor);
+    // An explicit parameter may itself be a numeric ID.
+    else if (template?.(anchor.descriptor)) required.push(anchor);
+  }
+  const selected = [...stable, ...required];
+  return (selected.length ? selected : ordered).slice(0, MAX_TRACE_ANCHORS).map((anchor) => anchor.descriptor);
 }
 
 /** Whether the app announces an outcome using the anchor's role. */
@@ -242,22 +239,25 @@ const COUNT_TEXT: readonly RegExp[] = [
   /(?:^|[^\d第\s])\s*\d+\s*(?:个|条|项)/u,
 ];
 
-/**
- * A bare number is a badge or a tally, `11` unread, and reads differently
- * once the data changes; it is volatile when it is all the anchor has to say.
- * The same digit inside a named control, a status labelled "Counter" that
- * reads `1` after one increment, is the step's effect and stays.
- */
-function isBareNumber(anchor: TraceTargetDescriptor): boolean {
-  const label = anchor.name ?? anchor.text;
-  return label !== undefined && /^\d+$/.test(label) && anchor.testId === undefined && (anchor.name === undefined || anchor.text === undefined || anchor.name === anchor.text);
+/** A formatted quantity or estimate, sometimes scaled, qualified, or open-ended. */
+const BARE_NUMBER = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:[万亿]\s*)?(?:[人次元%％]\+?|\+[人次元%％]?)?$/u;
+const BARE_FRACTION = /^\d+\s*\/\s*\d+$/u;
+
+/** Only the label itself is data. A named field's value or a separately labelled status is evidence. */
+function bareLabel(anchor: TraceTargetDescriptor): string | undefined {
+  if (anchor.testId !== undefined || anchor.placeholder !== undefined || anchor.inputPurpose !== undefined ||
+      anchor.value !== undefined || anchor.states !== undefined ||
+      (anchor.name !== undefined && anchor.text !== undefined && anchor.name !== anchor.text)) return undefined;
+  return anchor.name ?? anchor.text;
 }
 
 /** Whether an anchor's text cannot read the same on the next run; `countIsData` decides an anchor holding a count. */
 function isVolatileAnchor(anchor: TraceTargetDescriptor, countIsData: (anchor: TraceTargetDescriptor) => boolean): boolean {
   const texts = [anchor.text, anchor.name, anchor.value].filter((value): value is string => value !== undefined);
-  if (isBareNumber(anchor) || texts.some((value) => VOLATILE_TEXT.some((pattern) => pattern.test(value)))) return true;
-  return texts.some((value) => COUNT_TEXT.some((pattern) => pattern.test(value))) && countIsData(anchor);
+  const label = bareLabel(anchor);
+  if ((label !== undefined && BARE_NUMBER.test(label)) || texts.some((value) => VOLATILE_TEXT.some((pattern) => pattern.test(value)))) return true;
+  const count = (label !== undefined && BARE_FRACTION.test(label)) || texts.some((value) => COUNT_TEXT.some((pattern) => pattern.test(value)));
+  return count && countIsData(anchor);
 }
 
 /** An anchor with every digit run read as one placeholder: the text a running count keeps while its numbers move. */
@@ -266,7 +266,8 @@ function countShape(anchor: TraceTargetDescriptor): string {
 }
 
 function digitless(field: 'name' | 'text' | 'value', value: string | undefined): Partial<TraceTargetDescriptor> {
-  return value === undefined ? {} : { [field]: value.replace(/\d+/g, '#') };
+  if (value === undefined) return {};
+  return { [field]: BARE_FRACTION.test(value) ? '#/#' : value.replace(/\d+/g, '#') };
 }
 
 function isAlert(anchor: TraceTargetDescriptor): boolean {
@@ -365,9 +366,9 @@ export function deltaEvidenced(
   if (truncatedBaseline !== undefined) {
     // The list rows may have changed since recording. A strong outcome can
     // still prove the change. An input echo needs a witnessed removal.
-    const outcome = truncatedStartOutcome(inputTargets, truncatedBaseline.hasTemplateValue);
+    const template = templateOutcome(inputTargets, truncatedBaseline.hasTemplateValue);
     return (
-      appeared.some((anchor) => outcome(anchor) && !anchorIn(anchor, baseline)) ||
+      appeared.some((anchor) => (isAnnouncement(anchor) || template(anchor)) && !anchorIn(anchor, baseline)) ||
       gone.some((anchor) => !echoes(anchor) && anchorIn(anchor, baseline))
     );
   }

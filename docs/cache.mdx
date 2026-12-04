@@ -67,6 +67,14 @@ step can report `step.cache.notRecorded` with `param-collision` (see
 means the engine cut the end tree or a partial start did not prove a change.
 The step also reports `observationTruncated: true`.
 
+When the screen offers other evidence, the runner skips bare quantities
+such as `12,345.00` and `80%`. It skips a character count such as `8/40`
+when the count changed on the same screen or appeared on a new route.
+A changed input can still verify the value supplied by a `unique()` slot.
+Replay budgets include the observed wait after the last action, the final
+settled read, and three seconds of slack. The model's final decision time
+is excluded.
+
 A partial start can record if a complete end proves a route change, a new
 announcement, a `unique()` result, or a changed input with a separate
 removal. Replay checks the recorded anchors on a complete end tree. On the

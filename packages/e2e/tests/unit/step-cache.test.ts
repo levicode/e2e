@@ -145,9 +145,14 @@ const noEntry = fakeContext(async () => {
 /** What the executor costs between the hand-off and its verdict: a model call and its looks. */
 const EXECUTOR_TURN_MS = 4_000;
 
+/** Strict replay reads the stored entry without updating it. */
+function strictContext(context: AgentCacheContext): AgentCacheContext {
+  return { ...context, mode: 'read-only', strict: { advice: 're-record it' } };
+}
+
 /** The margin `step-cache` adds to a measured end wait, mirrored here so the
  * bound below moves when the runtime's moves. */
-const END_WAIT_MARGIN_MS = 10_000;
+const END_WAIT_MARGIN_MS = 3_000;
 
 /** What staging's own read costs, and room for the timer to round. */
 const SETTLED_READ_MS = 2_000;
@@ -434,6 +439,36 @@ describe('StepTraceSession', () => {
     expect(unmarked.cacheInfo).toMatchObject({ mode: 'missed' });
   });
 
+  it('replays a changed title length and estimate with the recorded input slot', async () => {
+    const field = { role: 'textbox', name: 'Title' };
+    const screen = (title: string, estimate: string): SemanticNode[] => [
+      { ...field, ref: { id: 'field', revision: 'r' }, value: title },
+      { ref: { id: 'count', revision: 'r' }, text: String(title.length) + '/90' },
+      { ref: { id: 'estimate', revision: 'r' }, text: estimate },
+    ];
+    const initial = screen('', '12,345,678');
+    const options = (name: string) => ({ params: { name }, templates: [{ pointer: '/name', value: name }] });
+    const first = 'a'.repeat(44);
+    const context = fakeContext(noEntry.store.read);
+    const recording = makeSession(context, makeHost(['/edit', '/edit'], [initial, screen(first, '34,567,890')]), options(first));
+    await recording.begin();
+    recording.record({ name: 'type', node: redacted(initial[0]!), value: first });
+    await recording.conclude('passed', 'updated the title');
+    const trace = stagedTrace(context);
+    expect(trace.endAnchors).toEqual([{ ...field, value: '{{param:/name}}' }]);
+    expect(trace.goneAnchors).toEqual([field]);
+
+    const next = 'b'.repeat(16);
+    const typed: string[] = [];
+    const host = makeHost(['/edit', '/edit'], [initial, screen(next, '98,765,432')]);
+    const session = makeSession(strictContext(entryContext(trace)), { ...host, actions: {
+      type: async (_target: unknown, value: string) => { typed.push(value); },
+    } as unknown as ExecutorActions }, options(next));
+    expect(await session.begin()).toMatchObject({ status: 'passed' });
+    expect(typed).toEqual([next]);
+    expect(session.cacheInfo).toMatchObject({ mode: 'self-finalized', replayedActions: 1, totalActions: 1 });
+  });
+
   it('records nothing when a unique() value is spelled by another param, and says so in the step detail', async () => {
     const context = fakeContext(noEntry.store.read);
     const session = makeSession(context, makeHost(['/reminders', '/reminders/7']), {
@@ -605,6 +640,65 @@ describe('StepTraceSession', () => {
     60_000,
   );
 
+  it('excludes the final model round trip from the post-action wait', async () => {
+    const settlingMs = 120;
+    vi.useFakeTimers();
+    const context = fakeContext(noEntry.store.read);
+    const base = makeHost(['/edit', '/edit'], [[], [savedMarker]]);
+    let observedAt = Date.now();
+    const host: StepCacheHost = { ...base, get lastObservedAtMs() { return observedAt; } };
+    const session = makeSession(context, host);
+    await session.begin();
+    vi.advanceTimersByTime(10_000);
+    session.record({ name: 'navigate', url: '/edit' });
+    vi.advanceTimersByTime(settlingMs);
+    observedAt = Date.now();
+    vi.advanceTimersByTime(25_000);
+    await session.conclude('passed', 'saved');
+    expect(stagedTrace(context).endWaitMs).toBe(END_WAIT_MARGIN_MS + settlingMs);
+  });
+
+  it('self-finalizes when a slow render returns within the measured observation budget', async () => {
+    vi.useFakeTimers();
+    vi.setTimerTickMode('nextTimerAsync');
+    const base = makeHost(['/edit', '/edit'], [[], [savedMarker]]);
+    let observedAt = Date.now();
+    const context = fakeContext(noEntry.store.read);
+    const recording = makeSession(context, { ...base, get lastObservedAtMs() { return observedAt; } });
+    await recording.begin();
+    recording.record({ name: 'navigate', url: '/edit' });
+    vi.advanceTimersByTime(14_000);
+    observedAt = Date.now();
+    vi.advanceTimersByTime(23_000);
+    await recording.conclude('passed', 'saved');
+    const trace = stagedTrace(context);
+    expect(trace.endWaitMs).toBe(END_WAIT_MARGIN_MS + 14_000);
+    const readyAt = Date.now() + 14_000;
+    const replay = makeSession(strictContext(entryContext(trace)), {
+      ...base, remainingMs: () => 90_000,
+      observe: async () => cacheScreen('/edit', Date.now() >= readyAt ? [savedMarker] : []),
+    });
+    expect(await replay.begin()).toMatchObject({ status: 'passed' });
+    expect(replay.cacheInfo).toMatchObject({ mode: 'self-finalized', replayedActions: 1 });
+  });
+
+  it('times the final settled read when the executor passed without a post-action look', async () => {
+    vi.useFakeTimers();
+    const context = fakeContext(noEntry.store.read);
+    const base = makeHost(['/edit', '/edit'], [[], [savedMarker]]);
+    let reads = 0;
+    const session = makeSession(context, { ...base, lastObservedAtMs: Date.now(), observe: async (mode) => {
+      if (++reads === 2) vi.advanceTimersByTime(8_000);
+      return base.observe(mode);
+    } });
+    await session.begin();
+    vi.advanceTimersByTime(1_000);
+    session.record({ name: 'navigate', url: '/edit' });
+    vi.advanceTimersByTime(25_000);
+    await session.conclude('passed', 'saved');
+    expect(stagedTrace(context).endWaitMs).toBe(END_WAIT_MARGIN_MS + 8_000);
+  });
+
   it('keeps app settling time after an executor action following an action-failed hand-off', async () => {
     vi.useFakeTimers();
     vi.setTimerTickMode('nextTimerAsync');
@@ -617,11 +711,13 @@ describe('StepTraceSession', () => {
     });
     let session: StepTraceSession | undefined;
     let replayed = 0;
+    let observedAt = Date.now();
     const paths = ['/start'];
     const screens: (readonly SemanticNode[])[] = [[], [savedMarker]];
     let currentPath: string | undefined;
     // This test host holds the failed replay on its route for staging.
     const host: StepCacheHost = {
+      get lastObservedAtMs() { return observedAt; },
       observe: async () => {
         const nextPath = paths.shift();
         if (nextPath !== undefined) currentPath = nextPath;
@@ -650,6 +746,8 @@ describe('StepTraceSession', () => {
     await vi.advanceTimersByTimeAsync(EXECUTOR_TURN_MS);
     session.record({ name: 'tap', node: redacted({ ref: { id: 'save', revision: 'r2' }, role: 'button', name: 'Save' }) });
     await vi.advanceTimersByTimeAsync(500);
+    observedAt = Date.now();
+    await vi.advanceTimersByTimeAsync(EXECUTOR_TURN_MS);
     await session.conclude('passed', 'saved after the hand-off');
     const recordedWait = stagedTrace(context).endWaitMs ?? 0;
     expect(recordedWait).toBeGreaterThan(END_WAIT_MARGIN_MS);
@@ -1563,11 +1661,9 @@ describe('settleStagedTraces and a re-recorded flow', () => {
 });
 
 describe('cache.strict', () => {
-  // A strict context is read-only whatever the configured mode (`createAgentCacheContext`).
-  const strict = (context: AgentCacheContext): AgentCacheContext => ({ ...context, mode: 'read-only', strict: { advice: 're-record it' } });
 
   it('fails a step whose recording diverged instead of handing it off, and keeps the cache detail', async () => {
-    const context = strict(entryContext({ endPath: '/customers', endAnchors: [savedAnchor] }));
+    const context = strictContext(entryContext({ endPath: '/customers', endAnchors: [savedAnchor] }));
     const session = makeSession(context, makeHost(['/pricing', '/customers']));
     await expect(session.begin()).rejects.toMatchObject({ code: 'REPLAY_STALE', category: 'configuration' });
     expect(session.cacheInfo).toMatchObject({ mode: 'agent-concluded', reason: 'end-mismatch' });
@@ -1575,18 +1671,18 @@ describe('cache.strict', () => {
 
   it('fails an entry it cannot read and a recording made on another screen', async () => {
     const malformed = { schemaVersion: 'trace-1', payload: { actions: 'not a list' } } as unknown as TraceEntry;
-    const unreadable = makeSession(strict(fakeContext(async () => ({ status: 'hit', entry: malformed, bytes: 1 }))), makeHost(['/']));
+    const unreadable = makeSession(strictContext(fakeContext(async () => ({ status: 'hit', entry: malformed, bytes: 1 }))), makeHost(['/']));
     await expect(unreadable.begin()).rejects.toMatchObject({ code: 'REPLAY_STALE' });
-    const elsewhere = makeSession(strict(entryContext({ startPath: '/pricing', actions: [{ name: 'tap', summary: 'tap button "Upgrade"', target: { role: 'button', name: 'Upgrade' } }] })), makeHost(['/billing']));
+    const elsewhere = makeSession(strictContext(entryContext({ startPath: '/pricing', actions: [{ name: 'tap', summary: 'tap button "Upgrade"', target: { role: 'button', name: 'Upgrade' } }] })), makeHost(['/billing']));
     await expect(elsewhere.begin()).rejects.toMatchObject({ code: 'REPLAY_STALE' });
     expect(elsewhere.cacheInfo).toMatchObject({ mode: 'missed', reason: 'wrong-context' });
   });
 
   it('still runs live a step with no recording and a recording too long to replay', async () => {
-    await expect(makeSession(strict(fakeContext(async () => ({ status: 'miss' }))), makeHost(['/'])).begin()).resolves.toBeUndefined();
+    await expect(makeSession(strictContext(fakeContext(async () => ({ status: 'miss' }))), makeHost(['/'])).begin()).resolves.toBeUndefined();
     const tapUpgrade = { name: 'tap', summary: 'tap button "Upgrade"', target: { role: 'button', name: 'Upgrade' } } as const;
     const truncated = makeSession(
-      strict(entryContext({ actions: Array.from({ length: 50 }, () => tapUpgrade), startPath: '/pricing', truncated: true })),
+      strictContext(entryContext({ actions: Array.from({ length: 50 }, () => tapUpgrade), startPath: '/pricing', truncated: true })),
       makeHost(['/pricing']),
     );
     await expect(truncated.begin()).resolves.toBeUndefined();
@@ -1594,7 +1690,7 @@ describe('cache.strict', () => {
 
   it('keeps the stale entry it failed on, so the next strict run fails on it too', async () => {
     const deleted: string[] = [];
-    const base = strict(entryContext({ endPath: '/customers', endAnchors: [savedAnchor] }));
+    const base = strictContext(entryContext({ endPath: '/customers', endAnchors: [savedAnchor] }));
     const context: AgentCacheContext = { ...base, store: { ...base.store, delete: async (key) => { deleted.push(key); } } };
     const session = makeSession(context, makeHost(['/pricing', '/customers']));
     await expect(session.begin()).rejects.toMatchObject({ code: 'REPLAY_STALE' });
@@ -1603,13 +1699,13 @@ describe('cache.strict', () => {
   });
 
   it('runs live when the store read rejects, since nothing says a recording exists', async () => {
-    const session = makeSession(strict(fakeContext(async () => { throw new Error('redis is down'); })), makeHost(['/']));
+    const session = makeSession(strictContext(fakeContext(async () => { throw new Error('redis is down'); })), makeHost(['/']));
     await expect(session.begin()).resolves.toBeUndefined();
     expect(session.cacheInfo).toMatchObject({ mode: 'missed', reason: 'invalid-entry' });
   });
 
   it('replays a recording that still holds as it always does', async () => {
-    const context = strict(entryContext({ endPath: '/customers', endAnchors: [savedAnchor] }));
+    const context = strictContext(entryContext({ endPath: '/customers', endAnchors: [savedAnchor] }));
     const verdict = await makeSession(context, makeHost(['/pricing', '/customers'], [[savedMarker]])).begin();
     expect(verdict?.status).toBe('passed');
   });

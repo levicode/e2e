@@ -132,6 +132,11 @@ export class ObservationFeed {
     return this.newest;
   }
 
+  /** Completion time of the most recent page observation, captured before the executor reads it. */
+  get lastObservedAtMs(): number {
+    return this.newestAt;
+  }
+
   /** The completed replay's final observation can seed a later stability check. */
   stabilitySample(): StabilitySample | undefined {
     const latest = this.newest;

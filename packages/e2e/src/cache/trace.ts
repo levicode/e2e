@@ -438,8 +438,8 @@ export interface ActionTrace {
   /** A partial starting tree requires a complete end observation to replay. */
   readonly baselineTruncated?: true;
   /**
-   * How long the recorded run took from its first action to its passing
-   * verdict, plus a margin. A replay waits up to this long for the anchors to
+   * Time from the last action to the executor's observation, plus the final
+   * settled read and a margin. A replay waits up to this long for the anchors to
    * appear: the recorded run waited for its effect too (a report that takes
    * half a minute), and the click alone proves nothing.
    */
