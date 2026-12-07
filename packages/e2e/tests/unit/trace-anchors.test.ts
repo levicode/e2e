@@ -40,7 +40,7 @@ describe('describeDeltaFromTruncatedStart', () => {
       node('result', { role: 'link', name: 'Result item%2012' }),
       savedMarker,
     ]);
-    const delta = describeDeltaFromTruncatedStart(start, end, [target], templateValueMatcher([{ pointer: '/id', value: 'item 12' }]));
+    const delta = describeDeltaFromTruncatedStart(start, end, { targets: [target] }, templateValueMatcher([{ pointer: '/id', value: 'item 12' }]));
     expect(delta?.appeared).toHaveLength(MAX_TRACE_ANCHORS);
     expect(delta?.gone).toHaveLength(MAX_TRACE_ANCHORS);
     expect(delta?.appeared.slice(0, 3)).toEqual([
@@ -64,7 +64,7 @@ describe('describeDeltaFromTruncatedStart', () => {
     const plainRow = node('plain', { role: 'row', name: `Item ${id} details`, children: [namedResult] });
     const end = nodes([...timedRows, timedResult, bareId, filled, plainRow, namedResult]);
 
-    const delta = describeDeltaFromTruncatedStart(nodes([input]), end, [target], templateValueMatcher([{ pointer: '/id', value: id }]));
+    const delta = describeDeltaFromTruncatedStart(nodes([input]), end, { targets: [target] }, templateValueMatcher([{ pointer: '/id', value: id }]));
     expect(delta?.appeared.slice(0, 5)).toEqual([
       { ...target, value: id },
       { role: 'link', name: `Item ${id}` },
@@ -77,8 +77,8 @@ describe('describeDeltaFromTruncatedStart', () => {
   it('accepts a changed input only when the complete end proves a separate removal', () => {
     const end = nodes([node('filled', { ...target, value: '42' }), ...newRows]);
     const withoutTemplates = templateValueMatcher([]);
-    expect(describeDeltaFromTruncatedStart(nodes([input]), end, [target], withoutTemplates)).toBeUndefined();
-    expect(describeDeltaFromTruncatedStart(nodes([input, oldRows[0]!]), end, [target], withoutTemplates)?.gone)
+    expect(describeDeltaFromTruncatedStart(nodes([input]), end, { targets: [target] }, withoutTemplates)).toBeUndefined();
+    expect(describeDeltaFromTruncatedStart(nodes([input, oldRows[0]!]), end, { targets: [target] }, withoutTemplates)?.gone)
       .toEqual([target, { role: 'listitem', name: 'Old row 0' }]);
   });
 });
@@ -101,6 +101,65 @@ describe('describeDelta', () => {
       ],
       gone: [{ role: 'status', name: 'Marker', text: 'empty' }],
     });
+  });
+
+  it('ranks destination controls and headings before plain text banners', () => {
+    const banner = Array.from({ length: MAX_TRACE_ANCHORS }, (_, i) => node('n' + i, { text: 'Notice ' + i }));
+    const roles = ['button', 'textbox', 'searchbox', 'heading', 'tab', 'link', 'combobox', 'navigation'];
+    const controls = roles.map((role) => node(role, { role, name: role, children: [toast] }));
+    const end = nodes([...banner, ...controls]);
+    expect(describeDelta(none, end, true).appeared.map(anchor => anchor.role)).toEqual(roles);
+    expect(describeDelta(none, end, false).appeared).toEqual(banner.map(({ text }) => ({ text })));
+  });
+
+  it('filters removed rows only with a parameterized input and a witnessed outcome', () => {
+    const field = { role: 'searchbox', name: 'Filter' };
+    const initial = node('field', field);
+    const previous = node('old', { text: 'Previous item' });
+    const dialog = node('picker', { role: 'dialog', name: 'Picker' });
+    const option = node('pick', { role: 'option', name: 'Default' });
+    const start = nodes([previous, dialog, option, initial, emptyMarker]);
+    const hasTemplateValue = templateValueMatcher([{ pointer: '/term', value: 'Maple' }]);
+    const filter = { targets: [field], templateInput: hasTemplateValue };
+    const end = nodes([node('field', { ...field, value: 'Maple' }), node('hit', { text: 'Found Maple' })]);
+    expect(describeDelta(start, end, false, filter).gone).toEqual([
+      { role: 'status', name: 'Marker', text: 'empty' }, field, { role: 'dialog', name: 'Picker' }, { role: 'option', name: 'Default' },
+    ]);
+    expect(describeDelta(start, end, false, { targets: [field] }).gone).toContainEqual({ text: 'Previous item' });
+    expect(describeDelta(nodes([previous]), none, false, filter).gone).toEqual([{ text: 'Previous item' }]);
+    const partial = nodes([initial, previous]);
+    expect(describeDeltaFromTruncatedStart(partial, end, filter, hasTemplateValue)?.gone).toEqual([field]);
+    expect(describeDeltaFromTruncatedStart(partial, nodes([node('field', { ...field, value: 'Maple' })]), filter, hasTemplateValue)).toBeUndefined();
+  });
+
+  it('keeps announced outcomes and changed control states on dismissal and rejects unexpected alerts', () => {
+    const button = { role: 'button', name: 'Apply' };
+    const toggle = { role: 'switch', name: 'Enabled' };
+    const start = nodes([node('apply', button), node('switch', toggle), node('old', { role: 'alert', name: 'Pending' })]);
+    const end = nodes([toast, node('switch', { ...toggle, states: { checked: true } }), node('ok', { role: 'alert', name: 'Accepted' })]);
+    const delta = describeDelta(start, end, false, { targets: [button], clicks: [button] });
+    expect(delta.appeared).toEqual([{ role: 'alert', name: 'Accepted' }, { ...toggle, states: ['checked'] }]);
+    const trace = { endAnchors: delta.appeared, goneAnchors: delta.gone };
+    expect(deltaMismatch(trace, end, start)).toBeUndefined();
+    expect(deltaMismatch(trace, nodes([node('switch', toggle), node('other', { role: 'alert', name: 'Rejected' })]), start))
+      .toMatchObject({ missing: delta.appeared, unrecordedAlerts: [{ role: 'alert', name: 'Rejected' }] });
+    const mixed = describeDelta(start, end, false, { targets: [button] });
+    expect(mixed.appeared).toContainEqual({ text: 'Playbook saved' });
+    const pressed = nodes([toast, node('apply', { ...button, states: { pressed: true } })]);
+    expect(describeDelta(start, pressed, false, { targets: [button], clicks: [button] }).appeared).toContainEqual({ text: 'Playbook saved' });
+  });
+
+  it('can witness a dismissed dialog while its trigger remains on screen', () => {
+    const trigger = { role: 'link', name: 'Back' };
+    const control = node('back', trigger);
+    const dialog = { role: 'dialog', name: 'Choose' };
+    const before = nodes([control, node('dialog', dialog)]);
+    const delta = describeDelta(before, nodes([control, toast]), false, { targets: [trigger], clicks: [trigger] });
+    expect(delta).toEqual({ appeared: [], gone: [dialog] });
+    const trace = { endAnchors: delta.appeared, goneAnchors: delta.gone };
+    expect(deltaEvidenced(trace, before, [trigger])).toBe(true);
+    expect(deltaEvidenced(trace, nodes([control]), [trigger])).toBe(false);
+    expect(deltaMismatch(trace, before, before)?.present).toEqual([dialog]);
   });
 
   it('records a removal as what vanished, so a delete has something to check', () => {
@@ -283,7 +342,7 @@ describe('describeDelta', () => {
     const value = 'item1234567890';
     const end = nodes([...rows, node('count', { role: 'status', text: '1,234' }),
       node('field', { ...field, value }), node('switch', { ...toggle, states: { checked: true } })]);
-    expect(describeDelta(start, end, false, [field, toggle]).appeared.slice(0, 2)).toEqual([
+    expect(describeDelta(start, end, false, { targets: [field, toggle] }).appeared.slice(0, 2)).toEqual([
       { ...field, value }, { ...toggle, states: ['checked'] },
     ]);
   });
@@ -303,7 +362,7 @@ describe('describeDelta', () => {
     expect(describeDelta(nodes([node('previous', { text: '0/40' })]), nodes([fraction]), false).appeared)
       .toEqual([{ text: '7 / 40' }]);
     expect(describeDeltaFromTruncatedStart(start, nodes([...end.values(), savedMarker,
-      node('total', { role: 'status', text: '19,876' })]), [field], () => false)?.appeared)
+      node('total', { role: 'status', text: '19,876' })]), { targets: [field] }, () => false)?.appeared)
       .toEqual([{ role: 'status', name: 'Marker', text: 'saved' }, { ...field, value: title }]);
   });
 
@@ -312,7 +371,7 @@ describe('describeDelta', () => {
     const ordinal = { text: '第 3 项设置' };
     const start = nodes([heading]);
     const end = nodes([heading, node('c', count), node('o', ordinal), row]);
-    expect(describeDelta(start, end, true).appeared).toEqual([ordinal, { role: 'link', name: 'PB-Twin-Alpha' }]);
+    expect(describeDelta(start, end, true).appeared).toEqual([{ role: 'link', name: 'PB-Twin-Alpha' }, ordinal]);
     expect(describeDelta(start, end, false).appeared).toContainEqual(count);
     expect(describeDelta(start, nodes([heading, node('c', count)]), true).appeared).toEqual([count]);
     expect(describeDelta(start, nodes([heading, node('a', { ...count, role: 'alert' }), row]), true).appeared)

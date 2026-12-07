@@ -439,6 +439,63 @@ describe('StepTraceSession', () => {
     expect(unmarked.cacheInfo).toMatchObject({ mode: 'missed' });
   });
 
+  it('records a parameterized filter without the old rows and keeps its result mandatory', async () => {
+    const field = { role: 'searchbox', name: 'Filter' };
+    const input: SemanticNode = { ...field, ref: { id: 'f', revision: 'r' } };
+    const old: SemanticNode = { ref: { id: 'row', revision: 'r' }, text: 'Previous item' };
+    const options = (term: string) => ({ params: { term }, templates: [{ pointer: '/term', value: term }] });
+    const after = (term: string) => [{ ...input, value: term }, { ref: { id: 'result', revision: 'r' }, text: 'Result ' + term }];
+    const context = fakeContext(noEntry.store.read);
+    const recording = makeSession(context, makeHost(['/list', '/list'], [[input, old], after('Maple')]), options('Maple'));
+    await recording.begin();
+    recording.record({ name: 'type', node: redacted(input), value: 'Maple' });
+    await recording.conclude('passed', 'filtered');
+    const trace = stagedTrace(context);
+    expect(trace.goneAnchors).toEqual([field]);
+    expect(trace.endAnchors).toContainEqual({ text: 'Result {{param:/term}}' });
+    const host = makeHost(['/list', '/list'], [[input], [...after('Cedar'), old]]);
+    const replay = makeSession(strictContext(entryContext(trace)), { ...host, actions: {
+      type: async () => undefined,
+    } as unknown as ExecutorActions }, options('Cedar'));
+    expect((await replay.begin())?.status).toBe('passed');
+    expect(replay.cacheInfo).toMatchObject({ mode: 'self-finalized', replayedActions: 1 });
+  });
+
+  it('strictly replays a dismissing tap when the uncovered summary changes', async () => {
+    const button: SemanticNode = { ref: { id: 'b', revision: 'r' }, role: 'button', name: 'Confirm' };
+    const summary: SemanticNode = { ref: { id: 's', revision: 'r' }, text: 'Selection: Maple' };
+    const context = fakeContext(noEntry.store.read);
+    const recording = makeSession(context, makeHost(['/form', '/form'], [[button], [summary]]));
+    await recording.begin();
+    recording.record({ name: 'tap', node: redacted(button) });
+    await recording.conclude('passed', 'closed');
+    const trace = stagedTrace(context);
+    expect(trace.goneAnchors).toEqual([{ role: 'button', name: 'Confirm' }]);
+    const host = makeHost(['/form', '/form'], [[button], [{ ...summary, text: 'Selection: Cedar' }]]);
+    const replay = makeSession(strictContext(entryContext(trace)), { ...host, actions: {
+      tap: async () => undefined,
+    } as unknown as ExecutorActions });
+    expect((await replay.begin())?.status).toBe('passed');
+    expect(replay.cacheInfo).toMatchObject({ mode: 'self-finalized', replayedActions: 1 });
+  });
+
+  it('masks newly allocated IDs after templating and replays the same route with fresh IDs', async () => {
+    const context = fakeContext(noEntry.store.read);
+    const options = (group: string) => ({ params: { group }, templates: [{ pointer: '/group', value: group }] });
+    const recording = makeSession(context, makeHost(['/shelf/7401', '/#/groups/5354/items/9132?ref=8563']), options('5354'));
+    await recording.begin();
+    recording.record({ name: 'navigate', url: '/new' });
+    await recording.conclude('passed', 'opened item');
+    const trace = stagedTrace(context);
+    expect(trace.startPath).toBe('/shelf/:id');
+    expect(trace.endPath).toBe('/#/groups/{{param:/group}}/items/:id?ref=:id');
+    expect(JSON.stringify(trace)).not.toMatch(/7401|5354|9132|8563/);
+    const host = makeHost(['/shelf/42', '/#/groups/8152/items/81?ref=97']);
+    const replay = makeSession(strictContext(entryContext(trace)), host, options('8152'));
+    expect((await replay.begin())?.status).toBe('passed');
+    expect(replay.cacheInfo).toMatchObject({ mode: 'self-finalized', replayedActions: 1 });
+  });
+
   it('replays a changed title length and estimate with the recorded input slot', async () => {
     const field = { role: 'textbox', name: 'Title' };
     const screen = (title: string, estimate: string): SemanticNode[] => [
@@ -1388,7 +1445,7 @@ describe('recording from a truncated baseline', () => {
     await cold.tap();
     await cold.session.conclude('passed', 'opened detail');
     const trace = stagedTrace(cache);
-    expect(trace).toMatchObject({ baselineTruncated: true, endPath: '/detail/123' });
+    expect(trace).toMatchObject({ baselineTruncated: true, endPath: '/detail/:id' });
     const warm = flow(entryContext(trace)).session;
     expect(await warm.begin()).toMatchObject({ status: 'passed' });
     expect(warm.cacheInfo).toMatchObject({ mode: 'self-finalized', replayedActions: 1, totalActions: 1 });
