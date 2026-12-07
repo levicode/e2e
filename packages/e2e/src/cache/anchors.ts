@@ -62,8 +62,8 @@ const ANCHOR_FIELDS: readonly DescriptorField[] = ['role', 'name', 'text', 'test
 /**
  * Roles an app announces an outcome in: the ARIA live regions a screen
  * reader reads out on change, and the alert dialog. The app itself says
- * this text reports what just happened, so these are recorded before any
- * other anchor and the cap never crowds them out.
+ * this text reports what just happened. Announcements lead the appeared
+ * anchors and follow direct dismissal evidence among the gone anchors.
  */
 const ANNOUNCEMENT_ROLES: ReadonlySet<string> = new Set(['alert', 'alertdialog', 'status']);
 
@@ -117,14 +117,15 @@ function selectDelta(
   hasTemplateValue?: (text: string) => boolean,
 ): StepDelta {
   const template = !routeMoved && hasTemplateValue ? templateOutcome(actions.targets, hasTemplateValue) : undefined;
-  const endAnchors = orderedSide(appeared, start, routeMoved, echoes, template, routeMoved);
+  const endAnchors = orderedSide(appeared, start, routeMoved, echoes, { template, destination: routeMoved });
   const filterEvidenced = !routeMoved && actions.templateInput !== undefined &&
     endAnchors.some((anchor) => echoes(anchor) || template?.(anchor) || isAnnouncement(anchor));
   const removed = filterEvidenced
     ? gone.filter(({ descriptor }) => echoes(descriptor) || isAnnouncement(descriptor) || isControl(descriptor) || descriptor.role === 'dialog')
     : gone;
-  const goneAnchors = orderedSide(removed, end, routeMoved, echoes);
-  if (!routeMoved && actions.clicks !== undefined && dismissed(goneAnchors, end, actions.clicks)) {
+  const dismissal = !routeMoved && actions.clicks !== undefined ? dismissalWitness(end, actions.clicks) : undefined;
+  const goneAnchors = orderedSide(removed, end, routeMoved, echoes, { dismissal });
+  if (dismissal !== undefined && goneAnchors.some(dismissal)) {
     const changed = new Set(gone.filter(({ descriptor }) => isControl(descriptor)).map(({ descriptor }) => identityKey(descriptor)));
     const effects = appeared.filter(({ descriptor }) => isAnnouncement(descriptor) || echoes(descriptor) || changed.has(identityKey(descriptor)));
     return { appeared: orderedSide(effects, start, false, echoes), gone: goneAnchors };
@@ -133,14 +134,13 @@ function selectDelta(
 }
 
 /** A dialog or tapped button must have actually disappeared. A button changing state also has a gone anchor. */
-function dismissed(
-  gone: readonly TraceTargetDescriptor[],
+function dismissalWitness(
   end: readonly AnchorNode[],
   targets: readonly TraceTargetDescriptor[],
-): boolean {
+): (anchor: TraceTargetDescriptor) => boolean {
   const buttons = new Set(targets.filter((target) => target.role === 'button').map(identityKey));
   const remaining = new Set(end.map(({ descriptor }) => identityKey(descriptor)));
-  return gone.some((anchor) => (anchor.role === 'dialog' || anchor.role === 'alertdialog' || buttons.has(identityKey(anchor))) && !remaining.has(identityKey(anchor)));
+  return (anchor) => (anchor.role === 'dialog' || anchor.role === 'alertdialog' || buttons.has(identityKey(anchor))) && !remaining.has(identityKey(anchor));
 }
 
 /** Whether an anchor describes an interactive control. */
@@ -218,11 +218,15 @@ function orderedSide(
   other: readonly AnchorNode[],
   routeMoved: boolean,
   echoes: (anchor: TraceTargetDescriptor) => boolean,
-  template?: (anchor: TraceTargetDescriptor) => boolean,
-  destination = false,
+  { template, destination, dismissal }: {
+    template?: ((anchor: TraceTargetDescriptor) => boolean) | undefined;
+    destination?: boolean;
+    dismissal?: ((anchor: TraceTargetDescriptor) => boolean) | undefined;
+  } = {},
 ): TraceTargetDescriptor[] {
   const otherShapes = new Set(other.map((anchor) => countShape(anchor.descriptor)));
   const volatile = (anchor: TraceTargetDescriptor) => isVolatileAnchor(anchor, (count) => routeMoved || otherShapes.has(countShape(count)));
+  const dismissals: AnchorNode[] = [];
   const announcements: AnchorNode[] = [];
   const preferred: { leaves: AnchorNode[]; containers: AnchorNode[] } = { leaves: [], containers: [] };
   const leaves: AnchorNode[] = [];
@@ -230,11 +234,12 @@ function orderedSide(
   for (const anchor of nodes) {
     const { descriptor } = anchor;
     const landmark = destination && (isControl(descriptor) || descriptor.role === 'heading' || descriptor.role === 'navigation');
-    if (isAnnouncement(descriptor)) announcements.push(anchor);
+    if (dismissal?.(descriptor)) dismissals.push(anchor);
+    else if (isAnnouncement(descriptor)) announcements.push(anchor);
     else if (echoes(descriptor) || template?.(descriptor) || landmark) (anchor.leaf ? preferred.leaves : preferred.containers).push(anchor);
     else (anchor.leaf ? leaves : containers).push(anchor);
   }
-  const ordered = [...announcements, ...preferred.leaves, ...preferred.containers, ...leaves, ...containers];
+  const ordered = [...dismissals, ...announcements, ...preferred.leaves, ...preferred.containers, ...leaves, ...containers];
   const stable: AnchorNode[] = [];
   const required: AnchorNode[] = [];
   for (const anchor of ordered) {
