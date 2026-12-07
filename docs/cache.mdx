@@ -76,7 +76,11 @@ controls and announcements still count, and unrelated old text rows drop
 out of the recording. When clicks dismiss a dialog or its button, replay
 checks the removal, announcements, and changed controls. The dismissed dialog
 and clicked button take the first slots among disappearing nodes. Text
-revealed behind them can change between runs.
+revealed behind them can change between runs. When a click opens another
+route, replay checks the route, the clicked control if it disappeared, and
+the destination's headings and controls. Links and banners can vary when
+those landmarks identify the page. A destination without landmarks keeps
+its other evidence. Replay still checks alerts.
 Replay budgets include the observed wait after the last action, the final
 settled read, and three seconds of slack. The model's final decision time
 is excluded.

@@ -75,7 +75,7 @@ const ANNOUNCEMENT_ROLES: ReadonlySet<string> = new Set(['alert', 'alertdialog',
  */
 const ALERT_ROLES: ReadonlySet<string> = new Set(['alert', 'alertdialog']);
 
-/** Recording actions that can explain screen changes on the same route. */
+/** Recording actions that can explain the screen change. */
 interface DeltaActions {
   readonly targets: readonly TraceTargetDescriptor[];
   /** Present only when a text or selection action actually wrote a template value. */
@@ -106,7 +106,45 @@ export function describeDelta(
   routeMoved: boolean,
   actions: DeltaActions = { targets: [] },
 ): StepDelta {
-  return selectDelta(comparedAnchors(startNodes, endNodes, actions.targets), routeMoved, actions, actions.templateInput);
+  const compared = comparedAnchors(startNodes, endNodes, actions.targets);
+  if (routeMoved && actions.clicks?.length) {
+    const { start, end, appeared, gone, echoes } = compared;
+    const clicked = new Set(actions.clicks.map(identityKey));
+    const remaining = new Set(end.map(({ descriptor }) => identityKey(descriptor)));
+    const departedClick = (anchor: TraceTargetDescriptor) => clicked.has(identityKey(anchor)) && !remaining.has(identityKey(anchor));
+    const departed = gone.filter(({ descriptor }) => departedClick(descriptor) || isMarkedContent(descriptor));
+    return {
+      appeared: orderedSide(destinationAnchors(appeared, endNodes), start, true, echoes, { destination: true }),
+      gone: orderedSide(departed, end, true, echoes, { dismissal: departedClick }),
+    };
+  }
+  return selectDelta(compared, routeMoved, actions, actions.templateInput);
+}
+
+/** Page controls and headings can identify the destination across changes to links and banners. */
+const DESTINATION_ROLES = new Set(['heading', 'button', 'textbox', 'searchbox', 'combobox', 'navigation', 'main']);
+const ANCILLARY_ROLES = new Set(['banner', 'complementary', 'contentinfo']);
+
+/** An explicit test id on page content identifies an outcome even on a page with named controls. */
+function isMarkedContent(anchor: TraceTargetDescriptor): boolean {
+  return anchor.testId !== undefined && anchor.role === undefined && anchor.text !== undefined;
+}
+
+function destinationAnchors(appeared: readonly AnchorNode[], endNodes: ReadonlyMap<string, RedactedNode>): readonly AnchorNode[] {
+  const ancillary = new Set<string>();
+  function mark(node: RedactedNode): void {
+    if (ancillary.has(node.ref.id)) return;
+    ancillary.add(node.ref.id);
+    node.children?.forEach(mark);
+  }
+  for (const node of endNodes.values()) {
+    if (ANCILLARY_ROLES.has(node.role ?? '')) mark(node);
+  }
+  const landmarks = appeared.filter(({ id, descriptor }) =>
+    !ancillary.has(id) && DESTINATION_ROLES.has(descriptor.role ?? '') && !isVolatileAnchor(descriptor, () => true));
+  if (landmarks.length === 0) return appeared;
+  return [...appeared.filter(({ id, descriptor }) =>
+    isAlert(descriptor) || (!ancillary.has(id) && (isMarkedContent(descriptor) || isAnnouncement(descriptor)))), ...landmarks];
 }
 
 /** Select the two sides together so either can supply evidence for the other. */
@@ -197,6 +235,7 @@ function comparedAnchors(
 
 /** One projected anchor with the node it came from. */
 interface AnchorNode {
+  readonly id: string;
   readonly descriptor: TraceTargetDescriptor;
   readonly key: string;
   readonly leaf: boolean;
@@ -486,7 +525,7 @@ function projectAnchors(nodes: ReadonlyMap<string, RedactedNode>): readonly Anch
     // An alert keyed by its shape: one whose countdown ticked while the step
     // ran stayed on screen, and is on neither side of the delta.
     const key = anchorKey(isAlert(descriptor) ? alertShape(descriptor) : descriptor);
-    anchors.push({ descriptor, key, leaf: node.children === undefined || node.children.length === 0 });
+    anchors.push({ id: node.ref.id, descriptor, key, leaf: node.children === undefined || node.children.length === 0 });
   }
   projections.set(nodes, anchors);
   return anchors;

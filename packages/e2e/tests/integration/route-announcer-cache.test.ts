@@ -19,6 +19,7 @@ it.each([
   ['announced', 'silent', true],
   ['silent', 'announced', true],
   ['announced', 'app-alert', false],
+  ['with-notice', 'shared-shell', true],
 ] as const)('records %s, replays %s, passes=%s', async (recordVariant, replayVariant, passes) => {
   const app = await startFixtureApp();
   const project = createProject({ 'tests/library.e2e.ts': SUITE });
