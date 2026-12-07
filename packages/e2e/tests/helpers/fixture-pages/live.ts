@@ -7,7 +7,7 @@ export const LIVE_PAGES: Record<string, PageRenderer> = {
   // schedule; an app alert with the same text must still gate replay.
   '/route-announcer': (_state, url) => `<!doctype html>
 <title>Acme Notes</title>
-<main><p data-testid="draft">Draft notes</p><a href="/library">Library</a></main>
+<main><p data-testid="draft">Draft notes</p><a href="/library">Library</a><span>All notes</span></main>
 <next-route-announcer></next-route-announcer>
 <script>
   const variant = ${JSON.stringify(url.searchParams.get('variant'))};
@@ -17,6 +17,8 @@ export const LIVE_PAGES: Record<string, PageRenderer> = {
     event.preventDefault();
     history.pushState({}, '', '/library');
     document.querySelector('main').innerHTML = '<h1>Library</h1><p data-testid="notes">Meeting notes</p>' +
+      (variant === 'with-notice' ? '<aside><a href="/storage">Storage settings</a></aside>' : '') +
+      (variant === 'shared-shell' ? '<span>All notes</span>' : '') +
       (variant === 'app-alert' ? '<div role="alert" data-testid="app-alert">Acme Notes</div>' : '');
     if (variant !== 'silent') announcer.firstElementChild.textContent = document.title;
   });

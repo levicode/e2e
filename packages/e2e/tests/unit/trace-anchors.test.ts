@@ -112,6 +112,44 @@ describe('describeDelta', () => {
     expect(describeDelta(none, end, false).appeared).toEqual(banner.map(({ text }) => ({ text })));
   });
 
+  it('checks the departing click and destination landmarks across changes to a shared shell', () => {
+    const save = { role: 'button', name: 'Save changes' };
+    const shared = node('shared', { text: 'All items' });
+    const notice = node('notice', { role: 'link', name: 'View storage notice' });
+    const bannerAction = node('banner-action', { role: 'button', name: 'Review plan' });
+    const banner = node('banner', { role: 'banner', name: 'Account information', children: [bannerAction] });
+    const create = node('create', { role: 'button', name: 'New playbook' });
+    const earlier = nodes([shared, node('submit', save)]);
+    const notices = Array.from({ length: MAX_TRACE_ANCHORS }, (_, i) => node('link' + i, { role: 'link', name: 'Activity ' + i }));
+    const first = nodes([...notices, notice, banner, bannerAction, heading, create]);
+    const delta = describeDelta(earlier, first, true, { targets: [save], clicks: [save] });
+    expect(delta).toEqual({
+      appeared: [{ role: 'heading', name: 'Playbooks' }, { role: 'button', name: 'New playbook' }],
+      gone: [save],
+    });
+    const recorded = { endAnchors: delta.appeared, goneAnchors: delta.gone };
+    const next = nodes([shared, heading, create]);
+    expect(deltaMismatch(recorded, next, earlier)).toBeUndefined();
+    expect(deltaMismatch(recorded, nodes([shared, create]), earlier)?.missing).toContainEqual({ role: 'heading', name: 'Playbooks' });
+    expect(deltaMismatch(recorded, nodes([heading, create, node('submit', save)]), earlier)?.present).toEqual([save]);
+    const error = node('error', { role: 'alert', text: 'Save failed' });
+    expect(deltaMismatch(recorded, nodes([shared, heading, create, error]), earlier)?.unrecordedAlerts).toHaveLength(1);
+    const alertBanner = node('notice-area', { role: 'banner', children: [error] });
+    expect(describeDelta(earlier, nodes([alertBanner, error, heading]), true, { targets: [save], clicks: [save] }).appeared)
+      .toEqual([{ role: 'alert', text: 'Save failed' }, { role: 'heading', name: 'Playbooks' }]);
+  });
+
+  it('keeps a recorded alert and a text-only destination when a clicked route has no stable landmark', () => {
+    const open = { role: 'link', name: 'Open result' };
+    const earlier = nodes([node('open', open), node('shell', { text: 'Workspaces' })]);
+    const message = node('message', { text: 'Document archived' });
+    const alert = node('alert', { role: 'alert', text: 'Review required' });
+    const end = nodes([message, alert]);
+    const delta = describeDelta(earlier, end, true, { targets: [open], clicks: [open] });
+    expect(delta).toEqual({ appeared: [{ role: 'alert', text: 'Review required' }, { text: 'Document archived' }], gone: [open] });
+    expect(deltaMismatch({ endAnchors: delta.appeared }, nodes([message]), earlier)?.missing).toContainEqual({ role: 'alert', text: 'Review required' });
+  });
+
   it('filters removed rows only with a parameterized input and a witnessed outcome', () => {
     const field = { role: 'searchbox', name: 'Filter' };
     const initial = node('field', field);
