@@ -146,7 +146,7 @@ describe('trace cache: every flow records on the first run and replays without a
     }
   });
 
-  it('records the start path with the minted id the recording run opened; a replay under another id leaves the entry as recorded', () => {
+  it('stores the route without its minted ID and keeps the entry after replay under another ID', () => {
     expect(recordedArchive!.payload.startPath).toBe('/records/:id');
     expect(recordedArchive!.payload.endAnchors).toContainEqual({ role: 'status', name: 'Record state', text: 'archived' });
     const [afterReplay] = entriesFor(project, 'archives a record');
