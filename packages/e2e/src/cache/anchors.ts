@@ -23,7 +23,7 @@
  * else matched (`deltaMismatch`).
  */
 
-import type { RedactedNode } from '../agent/observation.ts';
+import { INTERACTIVE_ROLES, type RedactedNode } from '../agent/observation.ts';
 import { describeTarget } from '../agent/actions.ts';
 import { bound, collapseText } from '../internal/text.ts';
 import { descriptorTiers, fieldsEqual, type DescriptorField } from './relocate.ts';
@@ -75,10 +75,19 @@ const ANNOUNCEMENT_ROLES: ReadonlySet<string> = new Set(['alert', 'alertdialog',
  */
 const ALERT_ROLES: ReadonlySet<string> = new Set(['alert', 'alertdialog']);
 
+/** Recording actions that can explain screen changes on the same route. */
+interface DeltaActions {
+  readonly targets: readonly TraceTargetDescriptor[];
+  /** Present only when a text or selection action actually wrote a template value. */
+  readonly templateInput?: (text: string) => boolean;
+  /** Targets of a click-only step. A point click can identify the control it landed within. */
+  readonly clicks?: readonly TraceTargetDescriptor[];
+}
+
 /**
  * Derives one step's delta between its starting observation and its passing
- * one. Each side is ordered announcements first, then leaves, then
- * containers, each in document order: a container's accessible name is
+ * one. Announcements and evidence specific to the action or destination
+ * come first, then leaves and containers in document order: a container's accessible name is
  * usually the concatenation of its children's, so it repeats what the
  * leaves already say, and on a list-heavy screen those repeats would crowd
  * the one status line that names the effect out of the cap. `routeMoved`
@@ -95,13 +104,48 @@ export function describeDelta(
   startNodes: ReadonlyMap<string, RedactedNode>,
   endNodes: ReadonlyMap<string, RedactedNode>,
   routeMoved: boolean,
-  inputTargets: readonly TraceTargetDescriptor[] = [],
+  actions: DeltaActions = { targets: [] },
 ): StepDelta {
-  const { start, end, appeared, gone, echoes } = comparedAnchors(startNodes, endNodes, inputTargets);
-  return {
-    appeared: orderedSide(appeared, start, routeMoved, echoes),
-    gone: orderedSide(gone, end, routeMoved, echoes),
-  };
+  return selectDelta(comparedAnchors(startNodes, endNodes, actions.targets), routeMoved, actions, actions.templateInput);
+}
+
+/** Select the two sides together so either can supply evidence for the other. */
+function selectDelta(
+  { start, end, appeared, gone, echoes }: ReturnType<typeof comparedAnchors>,
+  routeMoved: boolean,
+  actions: DeltaActions,
+  hasTemplateValue?: (text: string) => boolean,
+): StepDelta {
+  const template = !routeMoved && hasTemplateValue ? templateOutcome(actions.targets, hasTemplateValue) : undefined;
+  const endAnchors = orderedSide(appeared, start, routeMoved, echoes, template, routeMoved);
+  const filterEvidenced = !routeMoved && actions.templateInput !== undefined &&
+    endAnchors.some((anchor) => echoes(anchor) || template?.(anchor) || isAnnouncement(anchor));
+  const removed = filterEvidenced
+    ? gone.filter(({ descriptor }) => echoes(descriptor) || isAnnouncement(descriptor) || isControl(descriptor) || descriptor.role === 'dialog')
+    : gone;
+  const goneAnchors = orderedSide(removed, end, routeMoved, echoes);
+  if (!routeMoved && actions.clicks !== undefined && dismissed(goneAnchors, end, actions.clicks)) {
+    const changed = new Set(gone.filter(({ descriptor }) => isControl(descriptor)).map(({ descriptor }) => identityKey(descriptor)));
+    const effects = appeared.filter(({ descriptor }) => isAnnouncement(descriptor) || echoes(descriptor) || changed.has(identityKey(descriptor)));
+    return { appeared: orderedSide(effects, start, false, echoes), gone: goneAnchors };
+  }
+  return { appeared: endAnchors, gone: goneAnchors };
+}
+
+/** A dialog or tapped button must have actually disappeared. A button changing state also has a gone anchor. */
+function dismissed(
+  gone: readonly TraceTargetDescriptor[],
+  end: readonly AnchorNode[],
+  targets: readonly TraceTargetDescriptor[],
+): boolean {
+  const buttons = new Set(targets.filter((target) => target.role === 'button').map(identityKey));
+  const remaining = new Set(end.map(({ descriptor }) => identityKey(descriptor)));
+  return gone.some((anchor) => (anchor.role === 'dialog' || anchor.role === 'alertdialog' || buttons.has(identityKey(anchor))) && !remaining.has(identityKey(anchor)));
+}
+
+/** Whether an anchor describes an interactive control. */
+function isControl(anchor: TraceTargetDescriptor): boolean {
+  return INTERACTIVE_ROLES.has(anchor.role ?? '');
 }
 
 /**
@@ -112,17 +156,16 @@ export function describeDelta(
 export function describeDeltaFromTruncatedStart(
   startNodes: ReadonlyMap<string, RedactedNode>,
   endNodes: ReadonlyMap<string, RedactedNode>,
-  inputTargets: readonly TraceTargetDescriptor[],
+  actions: DeltaActions,
   hasTemplateValue: (text: string) => boolean,
 ): StepDelta | undefined {
-  const { start, end, appeared, gone, echoes } = comparedAnchors(startNodes, endNodes, inputTargets);
-  const template = templateOutcome(inputTargets, hasTemplateValue);
-  const endAnchors = orderedSide(appeared, start, false, echoes, template);
-  const goneAnchors = orderedSide(gone, end, false, echoes);
-  const recordedEchoes = inputEchoes(endAnchors, goneAnchors, inputTargets);
-  const witnessedOutcome = endAnchors.some((anchor) => isAnnouncement(anchor) || template(anchor));
-  if (!witnessedOutcome && !(endAnchors.some(recordedEchoes) && goneAnchors.some((anchor) => !echoes(anchor)))) return undefined;
-  return { appeared: endAnchors, gone: goneAnchors };
+  const compared = comparedAnchors(startNodes, endNodes, actions.targets);
+  const delta = selectDelta(compared, false, actions, hasTemplateValue);
+  const echoes = inputEchoes(delta.appeared, delta.gone, actions.targets);
+  const template = templateOutcome(actions.targets, hasTemplateValue);
+  const witnessedOutcome = delta.appeared.some((anchor) => isAnnouncement(anchor) || template(anchor));
+  if (!witnessedOutcome && !(delta.appeared.some(echoes) && delta.gone.some((anchor) => !compared.echoes(anchor)))) return undefined;
+  return delta;
 }
 
 /** A parameter that appeared on a node other than the control the step acted on. */
@@ -176,6 +219,7 @@ function orderedSide(
   routeMoved: boolean,
   echoes: (anchor: TraceTargetDescriptor) => boolean,
   template?: (anchor: TraceTargetDescriptor) => boolean,
+  destination = false,
 ): TraceTargetDescriptor[] {
   const otherShapes = new Set(other.map((anchor) => countShape(anchor.descriptor)));
   const volatile = (anchor: TraceTargetDescriptor) => isVolatileAnchor(anchor, (count) => routeMoved || otherShapes.has(countShape(count)));
@@ -184,8 +228,10 @@ function orderedSide(
   const leaves: AnchorNode[] = [];
   const containers: AnchorNode[] = [];
   for (const anchor of nodes) {
-    if (isAnnouncement(anchor.descriptor)) announcements.push(anchor);
-    else if (echoes(anchor.descriptor) || template?.(anchor.descriptor)) (anchor.leaf ? preferred.leaves : preferred.containers).push(anchor);
+    const { descriptor } = anchor;
+    const landmark = destination && (isControl(descriptor) || descriptor.role === 'heading' || descriptor.role === 'navigation');
+    if (isAnnouncement(descriptor)) announcements.push(anchor);
+    else if (echoes(descriptor) || template?.(descriptor) || landmark) (anchor.leaf ? preferred.leaves : preferred.containers).push(anchor);
     else (anchor.leaf ? leaves : containers).push(anchor);
   }
   const ordered = [...announcements, ...preferred.leaves, ...preferred.containers, ...leaves, ...containers];

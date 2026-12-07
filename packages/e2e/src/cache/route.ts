@@ -105,16 +105,9 @@ export function appLocation(location: string, appOrigin: string | undefined): st
  * browser's own page).
  */
 function locationParts(location: string): { readonly origin?: string; readonly pathname: string; readonly search: string } | undefined {
-  let origin: string | undefined;
-  let rest = location;
-  if (URL.canParse(location)) {
-    const url = new URL(location);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
-    origin = url.origin;
-    rest = `${url.pathname}${url.search}${url.hash}`;
-  } else if (!location.startsWith('/')) {
-    return undefined;
-  }
+  const address = webLocation(location);
+  if (address === undefined) return undefined;
+  const { origin, rest } = address;
   const hashAt = rest.indexOf('#');
   const fragment = hashAt === -1 ? '' : rest.slice(hashAt + 1);
   const [documentPath, documentSearch] = splitOnce(hashAt === -1 ? rest : rest.slice(0, hashAt), '?');
@@ -127,17 +120,74 @@ function locationParts(location: string): { readonly origin?: string; readonly p
   };
 }
 
+/** The web address as the URL parser reads it, relative paths kept as reported by the engine. */
+function webLocation(location: string): { readonly origin?: string; readonly rest: string } | undefined {
+  if (URL.canParse(location)) {
+    const url = new URL(location);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
+    return { origin: url.origin, rest: url.pathname + url.search + url.hash };
+  }
+  return location.startsWith('/') ? { rest: location } : undefined;
+}
+
 function splitOnce(text: string, separator: string): readonly [string, string] {
   const at = text.indexOf(separator);
   return at === -1 ? [text, ''] : [text.slice(0, at), text.slice(at + 1)];
+}
+
+/** Split raw URL components without interpreting punctuation inside a parameter's JSON Pointer. */
+function splitOutsideSlots(text: string, delimiter: string, firstOnly = false): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (const match of text.matchAll(/\{\{param:.*?\}\}|[/?#&=]/gu)) {
+    if (match[0] !== delimiter) continue;
+    parts.push(text.slice(start, match.index));
+    start = match.index + 1;
+    if (firstOnly) break;
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+/** The same minted-value test serves route comparison and the two stored path conditions. */
+function minted(value: string, patterns: readonly RegExp[]): boolean {
+  return patterns.some((pattern) => pattern.test(value));
+}
+
+/** Keep the original spelling of a literal or a slot, including a slot embedded in a larger component. */
+function storedComponent(raw: string, query: boolean): string {
+  if (raw.includes('{{param:')) return raw;
+  const decoded = query ? new URLSearchParams('v=' + raw).get('v')! : decodeSegment(raw);
+  return minted(decoded, query ? MINTED_VALUE : MINTED_SEGMENT) ? PARAM : raw;
+}
+
+/** Normalize the path and query on one side of a hash route. */
+function storedPathAndQuery(part: string): string {
+  const [path = '', search] = splitOutsideSlots(part, '?', true);
+  const pathname = splitOutsideSlots(path, '/').map((segment) => storedComponent(segment, false)).join('/');
+  if (search === undefined) return pathname;
+  const query = splitOutsideSlots(search, '&').map((term) =>
+    splitOutsideSlots(term, '=', true).map((component) => storedComponent(component, true)).join('='));
+  return pathname + '?' + query.join('&');
+}
+
+/** The templated location to persist, with allocated path segments and query terms masked on disk. */
+export function recordedPath(location: string): string {
+  // A URL parser would percent-encode the braces in a templated absolute path.
+  const authority = location.includes('{{param:') ? /^https?:\/\/(?:\{\{param:.*?\}\}|[^/?#])*/iu.exec(location)?.[0] : undefined;
+  const address = authority === undefined ? webLocation(location) : { origin: authority, rest: location.slice(authority.length) };
+  if (address === undefined) return location;
+  const [document = '', fragment] = splitOutsideSlots(address.rest, '#', true);
+  const base = (address.origin ?? '') + storedPathAndQuery(document);
+  if (fragment === undefined) return base;
+  return base + '#' + (fragment.startsWith('/') ? storedPathAndQuery(fragment) : fragment);
 }
 
 /** A query's parameters as route terms, `key=value` with a minted key or value as `:id`, sorted. */
 function queryTerms(search: string): string[] {
   const terms: string[] = [];
   for (const [key, value] of new URLSearchParams(search)) {
-    const minted = (text: string) => text !== '' && MINTED_VALUE.some((pattern) => pattern.test(text));
-    terms.push(`${minted(key) ? PARAM : key}=${minted(value) ? PARAM : value}`);
+    terms.push(`${minted(key, MINTED_VALUE) ? PARAM : key}=${minted(value, MINTED_VALUE) ? PARAM : value}`);
   }
   return terms.toSorted();
 }
@@ -151,7 +201,7 @@ function routeOf(location: string): Route {
     .filter((raw) => raw !== '')
     .map((raw) => {
       const text = decodeSegment(raw);
-      return MINTED_SEGMENT.some((pattern) => pattern.test(text)) ? PARAM : text;
+      return minted(text, MINTED_SEGMENT) ? PARAM : text;
     });
   return { kind: 'url', ...(parts.origin === undefined ? {} : { origin: parts.origin }), segments, query: queryTerms(parts.search) };
 }

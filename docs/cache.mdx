@@ -70,7 +70,12 @@ The step also reports `observationTruncated: true`.
 When the screen offers other evidence, the runner skips bare quantities
 such as `12,345.00` and `80%`. It skips a character count such as `8/40`
 when the count changed on the same screen or appeared on a new route.
-A changed input can still verify the value supplied by a `unique()` slot.
+On the same route, a filter that writes a `unique()` value can verify its
+input, a matching result, or an announcement. With that evidence, removed
+controls and announcements still count, and unrelated old text rows drop
+out of the recording. When clicks dismiss a dialog or its button, replay
+checks the removal, announcements, and changed controls. Text revealed
+behind it can change between runs.
 Replay budgets include the observed wait after the last action, the final
 settled read, and three seconds of slack. The model's final decision time
 is excluded.
@@ -244,6 +249,10 @@ by name and goes through authorization again.
 <Accordion title="What counts as the same route">
 路由由来源、路径和查询参数组成。应用使用 `#/...` 路由时，取井号后的路径，并一起比较文档和路由的查询参数。普通锚点片段不参与比较。路径或查询参数中的 ID、令牌、时间戳和缓存破坏参数会归为占位符，因此 `/orders/42?t=1727780000` 和 `/orders/7?t=1727780999` 属于同一路由。若升级引擎后，页面开始报告旧引擎遗漏的井号路由，原来只记录文档路径的条目需要在新引擎上重新录制。
 
+The recording stores those allocated segments and query terms as `:id` in
+both path conditions. A `unique()` slot keeps its spelling. On a new route,
+controls, headings, and navigation landmarks take anchor slots ahead of
+plain text.
 Every other query value is part of the route: `?mode=safe` and
 `?mode=unsafe` differ, and so do `/companies` and `/companies?tab=notes`, or
 a new tracking parameter. `/products/summer-sneaker` and

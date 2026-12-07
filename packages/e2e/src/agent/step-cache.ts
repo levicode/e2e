@@ -16,11 +16,11 @@ import { localFormOpening, type LocalFormCheck } from './replay-form.ts';
 import { deltaEvidenced, deltaMismatch, describeDelta, describeDeltaFromTruncatedStart, type DeltaMismatch } from '../cache/anchors.ts';
 import type { AgentCacheContext, ClaimedKey } from '../cache/context.ts';
 import { decideTraceReplay, opensWithNavigate, type TraceReplayMissReason } from '../cache/decide.ts';
-import { sameRoute } from '../cache/route.ts';
+import { recordedPath, sameRoute } from '../cache/route.ts';
 import { keyContextChanges, type CacheAgentIdentity } from '../cache/identity.ts';
 import { recordedProvenance, TraceRecorder, type TraceDefect } from '../cache/recorder.ts';
 import { expandTrace, templateParams, templatesCollide, templateTrace, templateValueMatcher, type ParamTemplate } from '../cache/template.ts';
-import { readTraceEntry, targetLabel, type ActionTrace, type DerivedReason, type RecordedAction, type RecordedModel, type TraceEntry, type TraceTargetDescriptor } from '../cache/trace.ts';
+import { isTapActionName, readTraceEntry, targetLabel, type ActionTrace, type DerivedReason, type RecordedAction, type RecordedModel, type TraceEntry, type TraceTargetDescriptor } from '../cache/trace.ts';
 import { sleep } from '../internal/time.ts';
 import type { StepCacheInfo } from '../run/steps.ts';
 import type { JsonValue } from '../types.ts';
@@ -654,10 +654,21 @@ export class StepTraceSession {
     // the ledger as it is now, an unchanged node is no delta.
     const startNodes = redactNodesAgain(this.startNodes, this.redaction);
     const routeMoved = this.startPath !== undefined && endPath !== undefined && !sameRoute(this.startPath, endPath);
-    const targets = inputTargets(recorder.recordedActions);
+    const recorded = recorder.recordedActions;
+    const hasTemplateValue = templateValueMatcher(this.options.templates);
+    const writesSlot = recorded.some((action) =>
+      (action.name === 'type' || action.name === 'typeText' || action.name === 'select') && hasTemplateValue(action.value));
+    const targets = inputTargets(recorded);
+    const clicksOnly = recorded.every((action) => isTapActionName(action.name) || action.name === 'tapAt');
+    const actions = {
+      targets,
+      ...(writesSlot ? { templateInput: hasTemplateValue } : {}),
+      ...(clicksOnly ? { clicks: targets.concat(recorded.flatMap((action) =>
+        action.name === 'tapAt' && action.within ? [action.within.target] : [])) } : {}),
+    };
     const delta = this.startTruncated && !routeMoved
-      ? describeDeltaFromTruncatedStart(startNodes, endNodes, targets, templateValueMatcher(this.options.templates))
-      : describeDelta(startNodes, endNodes, routeMoved, targets);
+      ? describeDeltaFromTruncatedStart(startNodes, endNodes, actions, hasTemplateValue)
+      : describeDelta(startNodes, endNodes, routeMoved, actions);
     if (delta === undefined) return this.skipTruncatedRecording();
     if (delta.appeared.length === 0 && delta.gone.length === 0 && !routeMoved) return 'no-change';
     const trace = recorder.finalize({
@@ -697,7 +708,11 @@ export class StepTraceSession {
     this.cache.staged.push({
       kind: 'write',
       keyHash: this.keyHash,
-      trace: templated,
+      trace: {
+        ...templated,
+        ...(templated.startPath === undefined ? {} : { startPath: recordedPath(templated.startPath) }),
+        ...(templated.endPath === undefined ? {} : { endPath: recordedPath(templated.endPath) }),
+      },
       stepIndex: this.options.stepIndex,
       ...(note === undefined ? {} : { note }),
     });
