@@ -662,6 +662,7 @@ export class StepTraceSession {
     const clicksOnly = recorded.every((action) => isTapActionName(action.name) || action.name === 'tapAt');
     const actions = {
       targets,
+      ...(clicksOnly && recorded.length === 1 && this.options.templates.length >= 2 ? { optionParams: this.options.templates } : {}),
       ...(writesSlot ? { templateInput: hasTemplateValue } : {}),
       ...(clicksOnly ? { clicks: targets.concat(recorded.flatMap((action) =>
         action.name === 'tapAt' && action.within ? [action.within.target] : [])) } : {}),
