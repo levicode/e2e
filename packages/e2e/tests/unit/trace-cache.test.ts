@@ -111,7 +111,7 @@ describe('trace-1 entry', () => {
   });
 
   it('round-trips both sides of the delta, anchor states included, and a long location whole', () => {
-    const goneAnchors = [{ role: 'listitem', name: 'Item A' }];
+    const goneAnchors = [{ role: 'listitem', name: 'Item A' }, { role: 'searchbox', name: 'Filter', controlAbsent: true as const }];
     const endAnchors = [{ role: 'switch', name: 'Email notifications', states: ['checked' as const, 'pressed' as const] }];
     const longPath = `/search?q=${'x'.repeat(1_000)}`;
     const entry = entryOf(trace({ startPath: longPath, endAnchors, goneAnchors }));
@@ -162,6 +162,10 @@ describe('trace-1 entry', () => {
       withPayload({ endAnchors: Array.from({ length: MAX_TRACE_ANCHORS + 1 }, (_, i) => ({ text: `a${i}` })) }),
     ],
     ['non-array gone anchors', withPayload({ goneAnchors: { role: 'status' } })],
+    ['absent filter on the positive side', withPayload({ endAnchors: [{ role: 'searchbox', name: 'Filter', controlAbsent: true }] })],
+    ['absent filter with a recorded value', withPayload({ goneAnchors: [{ role: 'textbox', name: 'Filter', value: 'a', controlAbsent: true }] })],
+    ['absent filter without an identity', withPayload({ goneAnchors: [{ role: 'textbox', controlAbsent: true }] })],
+    ['absence on an unrelated role', withPayload({ goneAnchors: [{ role: 'button', name: 'Save', controlAbsent: true }] })],
     ['too many gone anchors', withPayload({ goneAnchors: Array.from({ length: MAX_TRACE_ANCHORS + 1 }, (_, i) => ({ text: `a${i}` })) })],
     ['unknown anchor state', withPayload({ endAnchors: [{ role: 'switch', states: ['focused'] }] })],
     ['unsorted anchor states', withPayload({ endAnchors: [{ role: 'switch', states: ['selected', 'checked'] }] })],

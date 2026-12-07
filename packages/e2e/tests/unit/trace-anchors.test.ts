@@ -170,6 +170,47 @@ describe('describeDelta', () => {
     expect(describeDeltaFromTruncatedStart(partial, nodes([node('field', { ...field, value: 'Maple' })]), filter, hasTemplateValue)).toBeUndefined();
   });
 
+  it('checks a filtered option, its closed filter and a separate result across changes to other rows', () => {
+    const target = { text: 'Quinn' };
+    const filter = { role: 'searchbox', name: 'Owners', value: 'Quinn' };
+    const choice = node('label', target);
+    const option = node('option', { role: 'listitem', name: 'Quinn', children: [choice] });
+    const old = node('old', { text: 'Earlier document' });
+    const start = nodes([node('filter', filter), option, choice, old]);
+    const selected = node('selected', { text: 'Quinn' });
+    const expected = node('new', { text: 'Runbook' });
+    const extra = node('extra', { text: 'Catalog note' });
+    const end = nodes([selected, extra, expected]);
+    const actions = { targets: [target], clicks: [target], optionParams: [{ pointer: '/owner', value: 'Quinn' }, { pointer: '/document', value: 'Runbook' }] };
+    const delta = describeDelta(start, end, false, actions);
+    const recorded = { endAnchors: delta.appeared, goneAnchors: delta.gone };
+    expect(delta.appeared).toContainEqual(target);
+    expect(delta.appeared).toContainEqual({ text: 'Runbook' });
+    expect(delta.gone).toContainEqual({ role: 'listitem', name: 'Quinn' });
+    expect(deltaMismatch(recorded, nodes([old, selected, expected]), start)).toBeUndefined();
+    expect(deltaMismatch(recorded, nodes([node('other', { text: 'Morgan' }), expected]), start)?.missing).toContainEqual(target);
+    expect(deltaMismatch(recorded, nodes([selected, extra]), start)?.missing).toContainEqual({ text: 'Runbook' });
+    for (const value of ['Quinn', '', 'Morgan']) {
+      expect(deltaMismatch(recorded, nodes([selected, expected, node('filter', { ...filter, value })]), start)?.present).toHaveLength(1);
+    }
+    const error = node('error', { role: 'alert', text: 'Selection rejected' });
+    expect(deltaMismatch(recorded, nodes([selected, expected, error]), start)?.unrecordedAlerts).toHaveLength(1);
+    const withError = nodes([node('filter', filter), option, choice, old, error]);
+    const dismissed = describeDelta(withError, end, false, actions);
+    expect(deltaMismatch({ goneAnchors: dismissed.gone }, nodes([selected, expected, error]), withError)?.present)
+      .toContainEqual({ role: 'alert', text: 'Selection rejected' });
+    // A different click, an open filter or a missing result must keep the conservative delta.
+    const wrong = node('outside', { text: 'Apply' });
+    const otherClick = { targets: [{ text: 'Apply' }], clicks: [{ text: 'Apply' }], optionParams: actions.optionParams };
+    expect(describeDelta(nodes([node('filter', filter), option, choice, old, wrong]), end, false, otherClick).gone).toContainEqual({ text: 'Earlier document' });
+    const unrelated = node('link', { role: 'link', name: 'Quinn' });
+    const link = { role: 'link', name: 'Quinn' };
+    expect(describeDelta(nodes([node('filter', filter), option, choice, old, unrelated]), end, false, { ...actions, targets: [link], clicks: [link] }).gone)
+      .toContainEqual({ text: 'Earlier document' });
+    expect(describeDelta(start, nodes([selected, expected, node('filter', { ...filter, value: '' })]), false, actions).gone).toContainEqual({ text: 'Earlier document' });
+    expect(describeDelta(start, nodes([selected, extra]), false, actions).gone).toContainEqual({ text: 'Earlier document' });
+  });
+
   it('keeps announced outcomes and changed control states on dismissal and rejects unexpected alerts', () => {
     const button = { role: 'button', name: 'Apply' };
     const toggle = { role: 'switch', name: 'Enabled' };

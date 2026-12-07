@@ -3,6 +3,24 @@
 import { constant, type PageRenderer } from './page.ts';
 
 export const LIVE_PAGES: Record<string, PageRenderer> = {
+  '/filtered-owners': (_state, url) => `<!doctype html>
+<title>Documents</title><label>Find owner <input value="Quinn"></label>
+<ul role="listbox" aria-label="Owners"><li role="option" aria-label="Quinn">Quinn</li></ul>
+<main><p>Earlier document</p></main>
+<script>
+  const variant = ${JSON.stringify(url.searchParams.get('variant'))};
+  document.querySelector('[role=option]').onclick = () => {
+    if (variant === 'filter-open') document.querySelector('input').value = 'Another owner';
+    else document.querySelector('label').remove();
+    document.querySelector('ul').remove();
+    const selected = variant === 'wrong-owner' ? 'Morgan' : 'Quinn';
+    const item = variant === 'wrong-result' ? 'Inventory' : 'Runbook';
+    const note = variant === 'record' ? 'Catalog note A' : 'Earlier document';
+    document.querySelector('main').innerHTML =
+      '<button>' + selected + '</button><p data-testid="document">' + item + '</p><p>' + note + '</p>';
+    if (variant === 'app-alert') document.querySelector('main').insertAdjacentHTML('beforeend', '<p role="alert">Selection rejected</p>');
+  };
+</script>`,
   // Next.js App Router's shadow live region echoes the title on its own
   // schedule; an app alert with the same text must still gate replay.
   '/route-announcer': (_state, url) => `<!doctype html>

@@ -24,9 +24,10 @@
  */
 
 import { INTERACTIVE_ROLES, type RedactedNode } from '../agent/observation.ts';
-import { describeTarget } from '../agent/actions.ts';
+import { describeTarget, parentsOf } from '../agent/actions.ts';
 import { bound, collapseText } from '../internal/text.ts';
-import { descriptorTiers, fieldsEqual, type DescriptorField } from './relocate.ts';
+import { descriptorTiers, fieldsEqual, relocateDescriptor, type DescriptorField } from './relocate.ts';
+import type { ParamTemplate } from './template.ts';
 import {
   MAX_TRACE_ANCHORS,
   MAX_TRACE_DESCRIPTOR_CHARS,
@@ -82,6 +83,8 @@ interface DeltaActions {
   readonly templateInput?: (text: string) => boolean;
   /** Targets of a click-only step. A point click can identify the control it landed within. */
   readonly clicks?: readonly TraceTargetDescriptor[];
+  /** Marked parameters of a single click that could select a filtered option. */
+  readonly optionParams?: readonly ParamTemplate[];
 }
 
 /**
@@ -107,6 +110,10 @@ export function describeDelta(
   actions: DeltaActions = { targets: [] },
 ): StepDelta {
   const compared = comparedAnchors(startNodes, endNodes, actions.targets);
+  if (!routeMoved && actions.clicks?.length === 1 && actions.optionParams !== undefined) {
+    const selection = filteredOptionDelta(startNodes, compared, actions.clicks[0]!, actions.optionParams);
+    if (selection !== undefined) return selection;
+  }
   if (routeMoved && actions.clicks?.length) {
     const { start, end, appeared, gone, echoes } = compared;
     const clicked = new Set(actions.clicks.map(identityKey));
@@ -119,6 +126,47 @@ export function describeDelta(
     };
   }
   return selectDelta(compared, routeMoved, actions, actions.templateInput);
+}
+
+const OPTION_ROLES = new Set(['listitem', 'option', 'menuitem', 'menuitemradio']);
+
+/** The filter and clicked option disappeared, the choice is displayed, and a different requested result appeared. */
+function filteredOptionDelta(
+  startNodes: ReadonlyMap<string, RedactedNode>,
+  { end, appeared, gone }: ReturnType<typeof comparedAnchors>,
+  target: TraceTargetDescriptor,
+  params: readonly ParamTemplate[],
+): StepDelta | undefined {
+  const choice = params.find(({ value }) => value === target.text || value === target.name);
+  if (choice === undefined) return undefined;
+  const filters = gone.filter(({ descriptor }) =>
+    (descriptor.role === 'searchbox' || descriptor.role === 'textbox') && descriptor.value === choice.value);
+  if (filters.length !== 1) return undefined;
+  const { value: _query, states: _states, ...identity } = filters[0]!.descriptor;
+  const closed = { ...identity, controlAbsent: true as const };
+  if (anchorIn(closed, end)) return undefined;
+
+  const hit = relocateDescriptor(target, startNodes);
+  if (hit.kind !== 'found') return undefined;
+  const parents = parentsOf(startNodes);
+  let node = startNodes.get(hit.id);
+  while (node !== undefined && !OPTION_ROLES.has(node.role ?? '')) node = startNodes.get(parents.get(node.ref.id) ?? '');
+  const option = gone.find(({ id, descriptor }) => id === node?.ref.id && (descriptor.name === choice.value || descriptor.text === choice.value));
+  if (option === undefined) return undefined;
+
+  const selected = end.find(({ descriptor }) => !isAnnouncement(descriptor) && !OPTION_ROLES.has(descriptor.role ?? '') &&
+    (descriptor.text === choice.value || descriptor.name === choice.value || descriptor.value === choice.value));
+  const otherValues = new Set(params.map(({ value }) => value).filter(value => value !== choice.value));
+  const result = appeared.find(({ descriptor }) => !isAnnouncement(descriptor) &&
+    [descriptor.name, descriptor.text, descriptor.value].some(value => value !== undefined && otherValues.has(value)));
+  const announcements = appeared.filter(({ descriptor }) => isAnnouncement(descriptor));
+  const dismissed = gone.filter(({ descriptor }) => isAnnouncement(descriptor));
+  if (selected === undefined || result === undefined || selected.key === result.key ||
+      Math.max(announcements.length, dismissed.length) + 2 > MAX_TRACE_ANCHORS) return undefined;
+  return {
+    appeared: [...announcements, selected, result].map(({ descriptor }) => descriptor),
+    gone: [option.descriptor, closed, ...dismissed.map(({ descriptor }) => descriptor)],
+  };
 }
 
 /** Page controls and headings can identify the destination across changes to links and banners. */
@@ -492,7 +540,8 @@ function identityKey(descriptor: TraceTargetDescriptor): string {
  * Whether some tier of a recorded anchor equals some projected node on every
  * anchor field, and on its value and states exactly: an empty field is not
  * the field filled in, nor an unchecked switch the switch turned on. An
- * alert is compared by its shape (`alertShape`).
+ * alert is compared by its shape (`alertShape`). A filter recorded as
+ * closed remains present at any value or state.
  */
 function anchorIn(anchor: TraceTargetDescriptor, nodes: readonly AnchorNode[]): boolean {
   const states = statesKey(anchor.states);
@@ -500,8 +549,7 @@ function anchorIn(anchor: TraceTargetDescriptor, nodes: readonly AnchorNode[]): 
   return descriptorTiers(anchor).some((tier) =>
     nodes.some(
       (node) =>
-        node.descriptor.value === anchor.value &&
-        statesKey(node.descriptor.states) === states &&
+        (anchor.controlAbsent === true || (node.descriptor.value === anchor.value && statesKey(node.descriptor.states) === states)) &&
         fieldsEqual(shape(tier), shape(node.descriptor), ANCHOR_FIELDS),
     ),
   );

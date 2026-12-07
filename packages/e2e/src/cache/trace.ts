@@ -176,6 +176,8 @@ export interface TraceTargetDescriptor {
    * after, so its value is the step's effect.
    */
   readonly value?: string;
+  /** A removed filter must be absent even when its value or states changed. Only valid in goneAnchors. */
+  readonly controlAbsent?: true;
 }
 
 /** The node states an anchor records: the ones a step sets on a control it leaves on screen. */
@@ -574,7 +576,7 @@ function readActionTrace(document: unknown): ActionTrace | undefined {
   }
   const endAnchors = readAnchors(raw['endAnchors']);
   if (endAnchors === undefined) return undefined;
-  const goneAnchors = readAnchors(raw['goneAnchors']);
+  const goneAnchors = readAnchors(raw['goneAnchors'], true);
   if (goneAnchors === undefined) return undefined;
 
   const actionsRaw = raw['actions'];
@@ -606,10 +608,10 @@ function readActionTrace(document: unknown): ActionTrace | undefined {
 }
 
 /** One side of the recorded delta: absent reads as empty, anything malformed or over the cap as undefined. */
-function readAnchors(document: unknown): TraceTargetDescriptor[] | undefined {
+function readAnchors(document: unknown, gone = false): TraceTargetDescriptor[] | undefined {
   if (document === undefined) return [];
   if (!Array.isArray(document) || document.length > MAX_TRACE_ANCHORS) return undefined;
-  return each(document, readDescriptor);
+  return each(document, value => readDescriptor(value, gone));
 }
 
 /** The `modifiers` of a recorded tap-family action: a non-empty list of distinct key modifiers, or undefined when malformed. */
@@ -933,12 +935,12 @@ function mapDescriptors(descriptors: readonly TraceTargetDescriptor[], map: Trac
   return each(descriptors, (descriptor) => mapDescriptorText(descriptor, map));
 }
 
-function readDescriptor(document: unknown): TraceTargetDescriptor | undefined {
+function readDescriptor(document: unknown, allowAbsentControl = false): TraceTargetDescriptor | undefined {
   if (typeof document !== 'object' || document === null || Array.isArray(document)) {
     return undefined;
   }
   const raw = document as Record<string, unknown>;
-  const descriptor: Record<string, string | TracePosition | readonly TraceAnchorState[]> = {};
+  const descriptor: Record<string, string | true | TracePosition | readonly TraceAnchorState[]> = {};
   for (const field of DESCRIPTOR_FIELDS) {
     const value = raw[field];
     if (value === undefined) continue;
@@ -946,6 +948,12 @@ function readDescriptor(document: unknown): TraceTargetDescriptor | undefined {
     if (value !== '') descriptor[field] = value;
   }
   if (Object.keys(descriptor).length === 0) return undefined;
+  if (raw['controlAbsent'] !== undefined) {
+    if (!allowAbsentControl || raw['controlAbsent'] !== true || (descriptor['role'] !== 'textbox' && descriptor['role'] !== 'searchbox') ||
+        !['name', 'text', 'testId', 'placeholder', 'inputPurpose'].some(field => descriptor[field] !== undefined) ||
+        raw['value'] !== undefined || raw['states'] !== undefined) return undefined;
+    descriptor['controlAbsent'] = true;
+  }
   if (raw['position'] !== undefined) {
     const position = readPosition(raw['position']);
     if (position === undefined) return undefined;
