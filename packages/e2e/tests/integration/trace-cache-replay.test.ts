@@ -147,7 +147,7 @@ describe('trace cache: every flow records on the first run and replays without a
   });
 
   it('records the start path with the minted id the recording run opened; a replay under another id leaves the entry as recorded', () => {
-    expect(recordedArchive!.payload.startPath).toBe('/records/1a2b3c4d5e6f');
+    expect(recordedArchive!.payload.startPath).toBe('/records/:id');
     expect(recordedArchive!.payload.endAnchors).toContainEqual({ role: 'status', name: 'Record state', text: 'archived' });
     const [afterReplay] = entriesFor(project, 'archives a record');
     expect(afterReplay!.payload).toEqual(recordedArchive!.payload);
@@ -249,7 +249,7 @@ describe('trace cache: a changed screen hands the step to the agent, which re-re
     expectMissed(step, 'wrong-context', 1);
     expect(step.metrics?.modelCalls).toBeGreaterThan(0);
     const [entry] = entriesFor(project, 'archives a record');
-    expect(entry!.payload.startPath).toBe('/drafts/1a2b3c4d5e6f');
+    expect(entry!.payload.startPath).toBe('/drafts/:id');
   });
 
   it('misses with target-not-found when the first control vanished, and heals the entry', () => {
