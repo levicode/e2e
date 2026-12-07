@@ -149,6 +149,23 @@ describe('describeDelta', () => {
     expect(describeDelta(start, pressed, false, { targets: [button], clicks: [button] }).appeared).toContainEqual({ text: 'Playbook saved' });
   });
 
+  it.each([undefined, 'dialog', 'alertdialog'])('keeps dismissal evidence after a full page of disappearing nodes (%s)', (role) => {
+    const apply = { role: 'button', name: 'Apply' };
+    const container = role === undefined ? [] : [node('dialog', { role, name: 'Options' })];
+    const options = Array.from({ length: MAX_TRACE_ANCHORS + 1 }, (_, index) =>
+      node('item-' + index, { role: 'status', text: 'Option ' + index }));
+    const start = nodes([...options, ...container, node('apply', apply)]);
+    const end = nodes([node('summary', { text: 'Selected Maple' })]);
+    const delta = describeDelta(start, end, false, { targets: [apply], clicks: [apply] });
+    expect(delta.gone).toHaveLength(MAX_TRACE_ANCHORS);
+    expect(delta.gone).toContainEqual(apply);
+    if (role !== undefined) expect(delta.gone).toContainEqual({ role, name: 'Options' });
+    expect(delta.appeared).toEqual([]);
+    const trace = { endAnchors: delta.appeared, goneAnchors: delta.gone };
+    expect(deltaMismatch(trace, nodes([node('summary', { text: 'Selected Oak' })]), start)).toBeUndefined();
+    expect(deltaMismatch(trace, nodes([node('apply', apply)]), start)?.present).toContainEqual(apply);
+  });
+
   it('can witness a dismissed dialog while its trigger remains on screen', () => {
     const trigger = { role: 'link', name: 'Back' };
     const control = node('back', trigger);

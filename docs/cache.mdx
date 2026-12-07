@@ -74,8 +74,9 @@ On the same route, a filter that writes a `unique()` value can verify its
 input, a matching result, or an announcement. With that evidence, removed
 controls and announcements still count, and unrelated old text rows drop
 out of the recording. When clicks dismiss a dialog or its button, replay
-checks the removal, announcements, and changed controls. Text revealed
-behind it can change between runs.
+checks the removal, announcements, and changed controls. The dismissed dialog
+and clicked button take the first slots among disappearing nodes. Text
+revealed behind them can change between runs.
 Replay budgets include the observed wait after the last action, the final
 settled read, and three seconds of slack. The model's final decision time
 is excluded.
