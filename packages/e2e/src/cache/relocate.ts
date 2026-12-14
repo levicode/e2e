@@ -15,8 +15,9 @@
  * rules and can never drift from relocation.
  */
 
-import type { RedactedNode } from '../agent/observation.ts';
-import { containerKey, describeTarget, parentsOf } from '../agent/actions.ts';
+import { isActionable, isAnonymousClickable, type RedactedNode } from '../agent/observation.ts';
+import { collapseText } from '../internal/text.ts';
+import { MAX_WITHIN_CHARS, type Placement, containerKey, describeTarget, parentsOf } from '../agent/actions.ts';
 import type { TracePosition, TraceTargetDescriptor } from './trace.ts';
 
 /**
@@ -222,7 +223,14 @@ function matchingIds(
       : (() => {
           const parents = parentsOf(nodes);
           return candidates.filter(
-            (candidate) => containerKey(candidate.id, nodes, parents) === descriptor.within,
+            (candidate) => {
+              if (descriptor.domClass && descriptor.within?.startsWith(FIELD_PREFIX)) {
+                if (candidate.descriptor.domClass !== descriptor.domClass) return false;
+                const node = nodes.get(candidate.id);
+                return node !== undefined && fieldKey(node, nodes, parents) === descriptor.within;
+              }
+              return containerKey(candidate.id, nodes, parents) === descriptor.within;
+            },
           );
         })();
   for (const tier of descriptorTiers(descriptor)) {
@@ -242,6 +250,82 @@ function tierMatches(tier: TraceTargetDescriptor, candidates: readonly Described
   return candidates
     .filter((candidate) => fieldsEqual(tier, candidate.descriptor, fields))
     .map((candidate) => candidate.id);
+}
+
+/**
+ * A flattened form may put a switch beside its label and help text with
+ * no named group. Only a single static leaf immediately to its left on
+ * the same line can label it. Never look through a control or across rows.
+ * A renderer that retains field wrappers can instead expose a label node.
+ */
+function fieldKey(node: RedactedNode, nodes: ReadonlyMap<string, RedactedNode>, parents: ReadonlyMap<string, string>): string | undefined {
+  if (!isAnonymousClickable(node)) return undefined;
+  let branch = node;
+  for (;;) {
+    const parentId = parents.get(branch.ref.id);
+    if (parentId === undefined) return undefined;
+    const parent = nodes.get(parentId);
+    if (parent === undefined) return undefined;
+    const siblings = parent.children ?? [];
+    const index = siblings.findIndex(child => child.ref.id === branch.ref.id);
+    const label = siblings[index - 1];
+    if (label !== undefined && staticLabel(label)) {
+      const text = collapseText(label.text ?? label.name ?? '').trim();
+      if (!text || FIELD_PREFIX.length + text.length > MAX_WITHIN_CHARS) return undefined;
+      const explicit = /(?:^|[\s_-])label(?:$|\s)/iu.test(label.attributes?.['class'] ?? '') || label.role === 'label';
+      if (explicit && index === 1 && siblings.length === 2) return FIELD_PREFIX + text;
+      const box = node.rect;
+      const left = label.rect;
+      if (box && left && box.width > 0 && box.height > 0 && left.width > 0 && left.height > 0 &&
+          left.x + left.width <= box.x && box.x - left.x - left.width <= 128 &&
+          sharesLine(left, box) && !siblings.some(sibling =>
+            sibling !== label && sibling.ref.id !== branch.ref.id &&
+            sibling.rect !== undefined && sharesLine(sibling.rect, box) && sibling.rect.x < box.x)) {
+        return FIELD_PREFIX + text;
+      }
+      return undefined;
+    }
+    if (index !== 0 || siblings.length !== 1 || !['', 'none', 'generic'].includes(parent.role ?? '') || isActionable(parent)) return undefined;
+    branch = parent;
+  }
+}
+
+// Existing row keys collapse all whitespace, so the double space keeps
+// these keys distinct even from a row literally named "field: Audio".
+const FIELD_PREFIX = 'field:  ';
+type Box = NonNullable<RedactedNode['rect']>;
+
+function sharesLine(a: Box, b: Box): boolean {
+  return Math.abs(a.y + a.height / 2 - b.y - b.height / 2) <= Math.min(a.height, b.height) / 2;
+}
+
+function staticLabel(node: RedactedNode): boolean {
+  return !node.children?.length && !isActionable(node) && !node.value &&
+    ['', 'none', 'generic', 'label', 'text', 'StaticText'].includes(node.role ?? '');
+}
+
+/** Refine only a class collision, and only when the field really singles out the clicked node. */
+export function describePlacement(
+  node: RedactedNode,
+  nodes: ReadonlyMap<string, RedactedNode>,
+  parents: ReadonlyMap<string, string>,
+): Placement {
+  const within = containerKey(node.ref.id, nodes, parents);
+  const position = describePosition(node, within, nodes);
+  if (position && position.of > 1) {
+    const descriptor = describeTarget(node);
+    if (descriptor?.domClass && !descriptor.placeholder) {
+      const field = fieldKey(node, nodes, parents);
+      if (field) {
+        const matches = matchingIds({ ...descriptor, within: field }, nodes);
+        if (matches.length === 1 && matches[0] === node.ref.id) return { within: field };
+      }
+    }
+  }
+  return {
+    ...(within === undefined ? {} : { within }),
+    ...(position === undefined ? {} : { position }),
+  };
 }
 
 /** Beyond this many twins a description is not a control set but a list; a position there would be noise. */
