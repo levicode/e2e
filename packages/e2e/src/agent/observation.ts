@@ -296,7 +296,7 @@ const ACTIONABLE_STATES: ReadonlySet<string> = new Set(['clickable']);
  * because the public state vocabulary does not name every state an engine may
  * prove; `describeNode` renders the same true states verbatim.
  */
-function isActionable(node: RedactedNode): boolean {
+export function isActionable(node: RedactedNode): boolean {
   if (INTERACTIVE_ROLES.has(node.role ?? '')) return true;
   return Object.entries(node.states ?? {}).some(([state, value]) => value === true && ACTIONABLE_STATES.has(state));
 }

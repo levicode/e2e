@@ -88,7 +88,7 @@ export interface Placement {
 /** Roles whose first text names the thing a control belongs to: a row's key, a list item's title. */
 const CONTAINER_ROLES: ReadonlySet<string> = new Set(['row', 'listitem', 'article', 'group', 'region', 'dialog', 'tabpanel']);
 /** Longest container key kept. */
-const MAX_WITHIN_CHARS = 80;
+export const MAX_WITHIN_CHARS = 80;
 
 /**
  * The key of the nearest named container a node sits in, the first text of
